@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -41,6 +44,9 @@ jobs:
 
       - name: Run full test suite
         run: cargo test --verbose
+
+      - name: Test installer offline
+        run: sh tests/installer.sh
 
       - name: Verify release binary & benchmark build
         run: cargo build --release --bin minidb --example benchmark
