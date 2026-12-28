@@ -31,6 +31,9 @@ pub enum Keyword {
     Asc,
     Desc,
     Limit,
+    Index,
+    On,
+    Explain,
 }
 
 /// Tipos de tokens que produce el analizador léxico.
@@ -313,6 +316,9 @@ fn keyword_from_str(s: &str) -> Option<Keyword> {
         "ASC" => Some(Keyword::Asc),
         "DESC" => Some(Keyword::Desc),
         "LIMIT" => Some(Keyword::Limit),
+        "INDEX" => Some(Keyword::Index),
+        "ON" => Some(Keyword::On),
+        "EXPLAIN" => Some(Keyword::Explain),
         _ => None,
     }
 }

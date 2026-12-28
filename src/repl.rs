@@ -148,6 +148,7 @@ impl Repl {
                     }
                 }
             }
+            Ok(ExecutionResult::Explain(desc)) => writeln!(writer, "{desc}")?,
             Ok(ExecutionResult::NoOp) | Ok(ExecutionResult::Exit) => {}
             Err(err) => writeln!(writer, "Error: {err}")?,
         }
@@ -166,7 +167,7 @@ fn looks_like_sql(trimmed: &str) -> bool {
     };
     let first_upper = first.trim_end_matches(';').to_ascii_uppercase();
     match first_upper.as_str() {
-        "CREATE" | "INSERT" | "SELECT" | "DROP" | "SHOW" => true,
+        "CREATE" | "INSERT" | "SELECT" | "DROP" | "SHOW" | "EXPLAIN" => true,
         // `DELETE FROM tabla ...` es SQL; `DELETE clave` es KV.
         "DELETE" => parts
             .next()

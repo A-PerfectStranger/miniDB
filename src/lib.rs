@@ -3,6 +3,7 @@
 pub mod command;
 pub mod error;
 pub mod executor;
+pub mod index;
 pub mod lexer;
 pub mod parser;
 pub mod planner;

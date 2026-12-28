@@ -8,12 +8,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::error::{DbError, Result};
+use crate::index::KeyRange;
 
 pub use disk_kv::DiskKvStore;
-pub use pager::{DbHeader, PAGE_SIZE, Page, PageId, Pager};
+pub use pager::{CacheStats, DEFAULT_CACHE_CAPACITY, DbHeader, PAGE_SIZE, Page, PageId, Pager};
 pub use row::{KvRecord, Row, Value};
 pub use slotted_page::{MAX_RECORD_SIZE, RecordId, SLOT_SIZE, SlottedPage};
-pub use table::{ColumnSchema, TableSchema, TableStore};
+pub use table::{ColumnSchema, IndexSchema, TableSchema, TableStore};
 
 /// Almacén clave-valor simple en memoria (Fase 1).
 #[derive(Debug, Default)]
@@ -58,10 +59,9 @@ impl MemoryStore {
 
 /// Motor de almacenamiento unificado de `miniDB`.
 ///
-/// Un único [`Pager`] administra de forma segura tanto las páginas de datos KV
-/// (Fases 1–2, comenzando en `header.first_data_page`) como el catálogo y las
-/// tablas SQL (Fase 3+, comenzando en `header.catalog_page`) dentro del mismo
-/// archivo `.db` o en modo `:memory:`.
+/// Un único [`Pager`] con caché LRU administra de forma segura:
+/// - Páginas KV (Fases 1–2, `header.first_data_page`)
+/// - Catálogo, tablas SQL y sus índices B+ Tree (Fases 3–4, `header.catalog_page`)
 #[derive(Debug)]
 pub struct Database {
     pager: Pager,
@@ -89,7 +89,12 @@ impl Database {
 
     /// Abre una base de datos persistente existente o crea una nueva en `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let mut pager = Pager::open(path)?;
+        Self::open_with_cache_capacity(path, DEFAULT_CACHE_CAPACITY)
+    }
+
+    /// Abre una base de datos especificando la capacidad máxima del Buffer Pool LRU.
+    pub fn open_with_cache_capacity(path: impl AsRef<Path>, cache_capacity: usize) -> Result<Self> {
+        let mut pager = Pager::open_with_capacity(path, cache_capacity)?;
 
         // Cargar cadena KV (si existe)
         let mut kv_index = HashMap::new();
@@ -123,7 +128,7 @@ impl Database {
             current = next;
         }
 
-        // Cargar catálogo y tablas SQL (si existen)
+        // Cargar catálogo, tablas SQL e índices B+ Tree
         let tables = TableStore::load(&mut pager)?;
 
         Ok(Self {
@@ -213,7 +218,7 @@ impl Database {
         Ok(KvRecord::decode(raw)?.value)
     }
 
-    // --- Operaciones SQL Relacionales (Fase 3) ---
+    // --- Operaciones SQL Relacionales e Índices (Fases 3 y 4) ---
 
     pub fn catalog(&self) -> &TableStore {
         &self.tables
@@ -221,6 +226,16 @@ impl Database {
 
     pub fn create_table(&mut self, name: String, columns: Vec<ColumnSchema>) -> Result<()> {
         self.tables.create_table(&mut self.pager, name, columns)
+    }
+
+    pub fn create_index(
+        &mut self,
+        index_name: String,
+        table_name: &str,
+        column_index: usize,
+    ) -> Result<()> {
+        self.tables
+            .create_index(&mut self.pager, index_name, table_name, column_index)
     }
 
     pub fn drop_table(&mut self, table_name: &str) -> Result<()> {
@@ -235,6 +250,19 @@ impl Database {
         self.tables.scan_table(&mut self.pager, table_name)
     }
 
+    pub fn index_scan(
+        &mut self,
+        root_page: PageId,
+        range: KeyRange,
+    ) -> Result<Vec<(RecordId, Row)>> {
+        self.tables.index_scan(&mut self.pager, root_page, range)
+    }
+
+    pub fn index_contains_key(&mut self, root_page: PageId, key: i64) -> Result<bool> {
+        self.tables
+            .index_contains_key(&mut self.pager, root_page, key)
+    }
+
     pub fn delete_rows(&mut self, table_name: &str, rids: &[RecordId]) -> Result<usize> {
         self.tables.delete_rows(&mut self.pager, table_name, rids)
     }
@@ -245,6 +273,10 @@ impl Database {
 
     pub fn page_count(&self) -> u32 {
         self.pager.page_count()
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        self.pager.stats()
     }
 }
 

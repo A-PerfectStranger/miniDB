@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::{DbError, Result};
+use crate::index::{BPlusTree, KeyRange};
 use crate::parser::{ColumnDef, DataType};
 use crate::storage::pager::{PageId, Pager};
-use crate::storage::row::{Row, read_string, read_u8, read_u16_le, read_u32_le, write_string};
+use crate::storage::row::{Row, Value, read_string, read_u8, read_u16_le, read_u32_le, write_string};
 use crate::storage::slotted_page::{MAX_RECORD_SIZE, RecordId, SLOT_SIZE, SlottedPage};
 
 /// Esquema persistible de una columna.
@@ -24,6 +25,14 @@ impl From<ColumnDef> for ColumnSchema {
     }
 }
 
+/// Metadatos persistibles de un índice B+ Tree asociado a una columna de una tabla.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexSchema {
+    pub name: String,
+    pub column_index: usize,
+    pub root_page: PageId,
+}
+
 /// Metadatos completos de una tabla SQL, persistidos dentro del catálogo en disco.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableSchema {
@@ -31,6 +40,8 @@ pub struct TableSchema {
     pub columns: Vec<ColumnSchema>,
     /// Primera página de la cadena enlazada de *Slotted Pages* de esta tabla (`0` = vacía).
     pub first_page: PageId,
+    /// Índices B+ Tree persistidos en disco para esta tabla.
+    pub indexes: Vec<IndexSchema>,
 }
 
 const TYPE_INT: u8 = 1;
@@ -46,7 +57,14 @@ impl TableSchema {
             .find(|(_, col)| col.name.eq_ignore_ascii_case(name))
     }
 
-    /// Serializa el esquema de la tabla a bytes Little-Endian para guardarlo en el catálogo.
+    /// Busca un índice B+ Tree definido sobre la columna `column_index`.
+    pub fn find_index_for_column(&self, column_index: usize) -> Option<&IndexSchema> {
+        self.indexes
+            .iter()
+            .find(|idx| idx.column_index == column_index)
+    }
+
+    /// Serializa el esquema de la tabla (incluidos sus índices B+ Tree) en Little-Endian.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         write_string(&mut out, &self.name);
@@ -64,6 +82,16 @@ impl TableSchema {
             out.push(type_tag);
             out.push(u8::from(col.primary_key));
         }
+
+        let idx_count = u16::try_from(self.indexes.len()).expect("demasiados índices");
+        out.extend_from_slice(&idx_count.to_le_bytes());
+        for idx in &self.indexes {
+            write_string(&mut out, &idx.name);
+            let col_idx = u16::try_from(idx.column_index).expect("índice de columna fuera de rango");
+            out.extend_from_slice(&col_idx.to_le_bytes());
+            out.extend_from_slice(&idx.root_page.to_le_bytes());
+        }
+
         out
     }
 
@@ -103,6 +131,28 @@ impl TableSchema {
             });
         }
 
+        // Compatibilidad hacia atrás: archivos de la Fase 3 no tienen sección de índices al final.
+        let mut indexes = Vec::new();
+        if cursor < bytes.len() {
+            let idx_count = usize::from(read_u16_le(bytes, &mut cursor)?);
+            indexes.reserve(idx_count);
+            for _ in 0..idx_count {
+                let idx_name = read_string(bytes, &mut cursor)?;
+                let column_index = usize::from(read_u16_le(bytes, &mut cursor)?);
+                let root_page = read_u32_le(bytes, &mut cursor)?;
+                if column_index >= columns.len() {
+                    return Err(DbError::CorruptData(format!(
+                        "índice '{idx_name}' apunta a columna fuera de rango ({column_index})"
+                    )));
+                }
+                indexes.push(IndexSchema {
+                    name: idx_name,
+                    column_index,
+                    root_page,
+                });
+            }
+        }
+
         if cursor != bytes.len() {
             return Err(DbError::CorruptData(format!(
                 "bytes sobrantes al decodificar TableSchema: leídos {cursor} de {}",
@@ -114,6 +164,7 @@ impl TableSchema {
             name,
             columns,
             first_page,
+            indexes,
         })
     }
 }
@@ -127,12 +178,7 @@ struct TableEntry {
     page_chain: Vec<PageId>,
 }
 
-/// Catálogo y gestor de tablas relacionales persistido sobre [`Pager`] y [`SlottedPage`].
-///
-/// - El catálogo guarda cada [`TableSchema`] como un registro binario dentro de la
-///   cadena de páginas que comienza en `pager.header().catalog_page`.
-/// - Cada tabla tiene su propia cadena independiente de *Slotted Pages* que comienza
-///   en `schema.first_page`, donde cada registro es una [`Row`] serializada.
+/// Catálogo y gestor de tablas relacionales persistido sobre [`Pager`], [`SlottedPage`] y [`BPlusTree`].
 #[derive(Debug, Default)]
 pub struct TableStore {
     catalog_pages: Vec<PageId>,
@@ -141,7 +187,7 @@ pub struct TableStore {
 }
 
 impl TableStore {
-    /// Carga todas las tablas y sus cadenas de páginas desde `pager.header().catalog_page`.
+    /// Carga todas las tablas, sus cadenas de páginas y metadatos de índices desde disco.
     pub fn load(pager: &mut Pager) -> Result<Self> {
         let mut catalog_pages = Vec::new();
         let mut tables = HashMap::new();
@@ -208,6 +254,17 @@ impl TableStore {
             .map(|entry| &entry.schema)
     }
 
+    /// Comprueba si ya existe un índice con el nombre indicado en cualquier tabla.
+    pub fn has_index_named(&self, index_name: &str) -> bool {
+        self.tables.values().any(|entry| {
+            entry
+                .schema
+                .indexes
+                .iter()
+                .any(|idx| idx.name.eq_ignore_ascii_case(index_name))
+        })
+    }
+
     /// Devuelve los nombres de todas las tablas ordenados alfabéticamente.
     pub fn table_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.tables.values().map(|e| e.schema.name.clone()).collect();
@@ -215,7 +272,8 @@ impl TableStore {
         names
     }
 
-    /// Crea una tabla nueva, persiste su esquema en el catálogo y sincroniza a disco.
+    /// Crea una tabla nueva, genera índice B+ Tree automático si tiene `INT PRIMARY KEY`
+    /// y persiste el esquema en el catálogo.
     pub fn create_table(
         &mut self,
         pager: &mut Pager,
@@ -229,10 +287,23 @@ impl TableStore {
             )));
         }
 
+        let mut indexes = Vec::new();
+        for (col_idx, col) in columns.iter().enumerate() {
+            if col.primary_key && col.data_type == DataType::Int {
+                let root_page = BPlusTree::create(pager)?;
+                indexes.push(IndexSchema {
+                    name: format!("pk_{}_{}", name, col.name),
+                    column_index: col_idx,
+                    root_page,
+                });
+            }
+        }
+
         let schema = TableSchema {
             name,
             columns,
             first_page: 0,
+            indexes,
         };
         let encoded = schema.encode();
         let catalog_rid = insert_into_page_chain(
@@ -254,20 +325,64 @@ impl TableStore {
         Ok(())
     }
 
-    /// Elimina una tabla del catálogo y limpia las ranuras de sus páginas de datos.
+    /// Crea un índice B+ Tree sobre una columna `INT`, lo puebla con todas las filas
+    /// existentes y lo persiste en el catálogo.
+    pub fn create_index(
+        &mut self,
+        pager: &mut Pager,
+        index_name: String,
+        table_name: &str,
+        column_index: usize,
+    ) -> Result<()> {
+        if self.has_index_named(&index_name) {
+            return Err(DbError::ExecutionError(format!(
+                "el índice '{index_name}' ya existe"
+            )));
+        }
+
+        let existing_rows = self.scan_table(pager, table_name)?;
+        let key = table_name.to_ascii_lowercase();
+        let entry = self.tables.get_mut(&key).ok_or_else(|| {
+            DbError::ExecutionError(format!("la tabla '{table_name}' no existe"))
+        })?;
+
+        if entry.schema.find_index_for_column(column_index).is_some() {
+            let col_name = &entry.schema.columns[column_index].name;
+            return Err(DbError::ExecutionError(format!(
+                "la columna '{col_name}' de la tabla '{}' ya tiene un índice",
+                entry.schema.name
+            )));
+        }
+
+        let mut root_page = BPlusTree::create(pager)?;
+        for (rid, row) in existing_rows {
+            if let Value::Int(val) = row.values[column_index] {
+                root_page = BPlusTree::insert(pager, root_page, val, rid)?;
+            }
+        }
+
+        entry.schema.indexes.push(IndexSchema {
+            name: index_name,
+            column_index,
+            root_page,
+        });
+        persist_table_schema(pager, &mut self.catalog_pages, entry)?;
+        pager.flush_all()?;
+        Ok(())
+    }
+
+    /// Elimina una tabla del catálogo y limpia sus páginas de datos.
     pub fn drop_table(&mut self, pager: &mut Pager, table_name: &str) -> Result<()> {
         let key = table_name.to_ascii_lowercase();
         let entry = self.tables.remove(&key).ok_or_else(|| {
             DbError::ExecutionError(format!("la tabla '{table_name}' no existe"))
         })?;
 
-        // Eliminar entrada del catálogo
         {
             let cat_page = pager.read_page_mut(entry.catalog_rid.page_id)?;
             SlottedPage::delete(cat_page.data_mut(), entry.catalog_rid.slot_id);
         }
 
-        // Limpiar registros de sus páginas de datos (las páginas quedan vacías y válidas)
         for page_id in entry.page_chain {
             let page = pager.read_page_mut(page_id)?;
             SlottedPage::init(page.data_mut());
@@ -277,7 +392,8 @@ impl TableStore {
         Ok(())
     }
 
-    /// Inserta una fila serializada en la tabla indicada y sincroniza a disco.
+    /// Inserta una fila serializada en la tabla, actualiza todos sus índices B+ Tree
+    /// y sincroniza los cambios a disco.
     pub fn insert_row(
         &mut self,
         pager: &mut Pager,
@@ -297,23 +413,26 @@ impl TableStore {
             DbError::ExecutionError(format!("la tabla '{table_name}' no existe"))
         })?;
 
-        let mut new_first_page: Option<PageId> = None;
+        let mut schema_changed = false;
         let rid = insert_into_page_chain(pager, &mut entry.page_chain, &encoded, |_, first_id| {
-            new_first_page = Some(first_id);
+            entry.schema.first_page = first_id;
+            schema_changed = true;
             Ok(())
         })?;
 
-        if let Some(first_id) = new_first_page {
-            entry.schema.first_page = first_id;
-            let updated_schema = entry.schema.encode();
-            let cat_page = pager.read_page_mut(entry.catalog_rid.page_id)?;
-            let updated =
-                SlottedPage::update(cat_page.data_mut(), entry.catalog_rid.slot_id, &updated_schema)?;
-            if !updated {
-                return Err(DbError::CorruptData(
-                    "no se pudo actualizar first_page en el catálogo".into(),
-                ));
+        // Mantener sincronizados todos los índices B+ Tree de esta tabla.
+        for idx in &mut entry.schema.indexes {
+            if let Value::Int(val) = row.values[idx.column_index] {
+                let new_root = BPlusTree::insert(pager, idx.root_page, val, rid)?;
+                if new_root != idx.root_page {
+                    idx.root_page = new_root;
+                    schema_changed = true;
+                }
             }
+        }
+
+        if schema_changed {
+            persist_table_schema(pager, &mut self.catalog_pages, entry)?;
         }
 
         pager.flush_all()?;
@@ -338,7 +457,40 @@ impl TableStore {
         Ok(rows)
     }
 
-    /// Elimina un conjunto de filas por su [`RecordId`] y sincroniza a disco.
+    /// Recupera únicamente las filas apuntadas por un índice B+ Tree dentro de `range` (`IndexScan`).
+    pub fn index_scan(
+        &self,
+        pager: &mut Pager,
+        root_page: PageId,
+        range: KeyRange,
+    ) -> Result<Vec<(RecordId, Row)>> {
+        let rids = BPlusTree::search_range(pager, root_page, range)?;
+        let mut rows = Vec::with_capacity(rids.len());
+        for rid in rids {
+            let row = Self::fetch_row(pager, rid)?;
+            rows.push((rid, row));
+        }
+        Ok(rows)
+    }
+
+    /// Comprueba en tiempo `O(log N)` si `key` existe en un índice B+ Tree.
+    pub fn index_contains_key(&self, pager: &mut Pager, root_page: PageId, key: i64) -> Result<bool> {
+        Ok(!BPlusTree::search_eq(pager, root_page, key)?.is_empty())
+    }
+
+    /// Lee una fila individual directamente por su [`RecordId`] (`O(1)` accesos a página).
+    pub fn fetch_row(pager: &mut Pager, rid: RecordId) -> Result<Row> {
+        let page = pager.read_page(rid.page_id)?;
+        let raw = SlottedPage::get(page.data(), rid.slot_id)?.ok_or_else(|| {
+            DbError::CorruptData(format!(
+                "el índice apunta a una ranura vacía ({}, {})",
+                rid.page_id, rid.slot_id
+            ))
+        })?;
+        Row::decode(raw)
+    }
+
+    /// Elimina filas por su [`RecordId`], actualizando todos los índices B+ Tree de la tabla.
     pub fn delete_rows(
         &mut self,
         pager: &mut Pager,
@@ -346,14 +498,24 @@ impl TableStore {
         rids: &[RecordId],
     ) -> Result<usize> {
         let key = table_name.to_ascii_lowercase();
-        if !self.tables.contains_key(&key) {
-            return Err(DbError::ExecutionError(format!(
-                "la tabla '{table_name}' no existe"
-            )));
-        }
+        let entry = self.tables.get(&key).ok_or_else(|| {
+            DbError::ExecutionError(format!("la tabla '{table_name}' no existe"))
+        })?;
+        let indexes = entry.schema.indexes.clone();
 
         let mut deleted = 0;
         for &rid in rids {
+            // Antes de borrar el slot, leemos la fila para eliminar sus claves de cada índice.
+            if !indexes.is_empty()
+                && let Ok(row) = Self::fetch_row(pager, rid)
+            {
+                for idx in &indexes {
+                    if let Value::Int(val) = row.values[idx.column_index] {
+                        let _ = BPlusTree::delete(pager, idx.root_page, val, rid)?;
+                    }
+                }
+            }
+
             let page = pager.read_page_mut(rid.page_id)?;
             if SlottedPage::delete(page.data_mut(), rid.slot_id) {
                 deleted += 1;
@@ -365,6 +527,30 @@ impl TableStore {
         }
         Ok(deleted)
     }
+}
+
+fn persist_table_schema(
+    pager: &mut Pager,
+    catalog_pages: &mut Vec<PageId>,
+    entry: &mut TableEntry,
+) -> Result<()> {
+    let encoded = entry.schema.encode();
+    let updated = {
+        let cat_page = pager.read_page_mut(entry.catalog_rid.page_id)?;
+        SlottedPage::update(cat_page.data_mut(), entry.catalog_rid.slot_id, &encoded)?
+    };
+    if !updated {
+        let new_rid =
+            insert_into_page_chain(pager, catalog_pages, &encoded, |p, first_id| {
+                p.set_catalog_page(first_id)
+            })?;
+        {
+            let old_page = pager.read_page_mut(entry.catalog_rid.page_id)?;
+            SlottedPage::delete(old_page.data_mut(), entry.catalog_rid.slot_id);
+        }
+        entry.catalog_rid = new_rid;
+    }
+    Ok(())
 }
 
 /// Recorre y valida una cadena de *Slotted Pages* comenzando en `first_page`.
@@ -455,7 +641,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::row::Value;
 
     #[test]
     fn schema_roundtrip_and_table_crud_over_pager() {
@@ -481,10 +666,25 @@ mod tests {
             )
             .unwrap();
 
+        // Debe haberse creado un índice B+ Tree automático para `id INT PRIMARY KEY`
+        let pk_idx = store
+            .get_schema("users")
+            .unwrap()
+            .find_index_for_column(0)
+            .unwrap()
+            .clone();
+
         let r1 = Row::new(vec![Value::Int(1), Value::Text("Carlos".into())]);
         let r2 = Row::new(vec![Value::Int(2), Value::Text("Laura".into())]);
         let rid1 = store.insert_row(&mut pager, "users", &r1).unwrap();
         let _rid2 = store.insert_row(&mut pager, "users", &r2).unwrap();
+
+        // Verificar lectura directa por índice
+        let found = store
+            .index_scan(&mut pager, pk_idx.root_page, KeyRange::eq(2))
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, r2);
 
         // Recargar el catálogo desde las mismas páginas del Pager
         let reloaded = TableStore::load(&mut pager).unwrap();
@@ -493,10 +693,9 @@ mod tests {
         assert_eq!(scanned[0].1, r1);
         assert_eq!(scanned[1].1, r2);
 
-        // Borrar fila 1
+        // Borrar fila 1 y confirmar que también desapareció del índice B+ Tree
         assert_eq!(store.delete_rows(&mut pager, "users", &[rid1]).unwrap(), 1);
-        let after = store.scan_table(&mut pager, "users").unwrap();
-        assert_eq!(after.len(), 1);
-        assert_eq!(after[0].1, r2);
+        assert!(!store.index_contains_key(&mut pager, pk_idx.root_page, 1).unwrap());
+        assert!(store.index_contains_key(&mut pager, pk_idx.root_page, 2).unwrap());
     }
 }

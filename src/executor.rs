@@ -4,16 +4,13 @@ use std::path::Path;
 use crate::command::Command;
 use crate::error::{DbError, Result};
 use crate::parser::{BinaryOp, Parser};
-use crate::planner::{BoundExpr, Plan, Planner};
+use crate::planner::{BoundExpr, BoundOrderBy, Plan, Planner};
 use crate::storage::{Database, Row, Value};
 
 /// Resultado estructurado que produce el motor al ejecutar un comando o consulta SQL.
-///
-/// Separar el resultado del formato de impresión mantiene al ejecutor
-/// independiente de la terminal y permite que el REPL dibuje tablas limpias.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionResult {
-    /// Operación completada con éxito (`SET`, `CREATE TABLE`, `INSERT`, `DROP TABLE`).
+    /// Operación completada con éxito (`SET`, `CREATE TABLE`, `CREATE INDEX`, `INSERT`, `DROP TABLE`).
     Ok,
     /// Resultado de una lectura KV (`GET`): `Some(valor)` o `None` si no existe.
     Value(Option<String>),
@@ -28,13 +25,15 @@ pub enum ExecutionResult {
     RowsAffected(usize),
     /// Listado de tablas existentes (`SHOW TABLES`).
     TableList(Vec<String>),
+    /// Descripción textual del plan elegido por el planificador (`EXPLAIN`).
+    Explain(String),
     /// Señal de cierre de sesión (`EXIT`).
     Exit,
     /// Línea vacía; no genera salida.
     NoOp,
 }
 
-/// Motor de ejecución unificado de `miniDB` (KV + SQL).
+/// Motor de ejecución unificado de `miniDB` (KV + SQL + Índices B+ Tree).
 #[derive(Debug, Default)]
 pub struct Executor {
     db: Database,
@@ -52,6 +51,13 @@ impl Executor {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
             db: Database::open(path)?,
+        })
+    }
+
+    /// Crea un ejecutor persistente con una capacidad personalizada para el Buffer Pool LRU.
+    pub fn open_with_cache_capacity(path: impl AsRef<Path>, cache_capacity: usize) -> Result<Self> {
+        Ok(Self {
+            db: Database::open_with_cache_capacity(path, cache_capacity)?,
         })
     }
 
@@ -76,7 +82,7 @@ impl Executor {
     }
 
     /// Ejecuta una consulta SQL completa recorriendo todo el pipeline:
-    /// `Lexer -> Parser -> Planner -> Executor -> Storage`.
+    /// `Lexer -> Parser -> Planner -> Executor -> Storage / B+ Tree`.
     pub fn execute_sql(&mut self, sql: &str) -> Result<ExecutionResult> {
         let stmt = Parser::parse_sql(sql)?;
         let plan = Planner::plan(stmt, self.db.catalog())?;
@@ -90,15 +96,34 @@ impl Executor {
                 self.db.create_table(name, columns)?;
                 Ok(ExecutionResult::Ok)
             }
+            Plan::CreateIndex {
+                name,
+                table_name,
+                column_index,
+            } => {
+                self.db.create_index(name, &table_name, column_index)?;
+                Ok(ExecutionResult::Ok)
+            }
             Plan::Insert {
                 table_name,
                 row,
                 primary_key_col,
+                primary_key_index_root,
             } => {
                 if let Some(pk_idx) = primary_key_col {
                     let pk_val = &row.values[pk_idx];
-                    let existing = self.db.scan_table(&table_name)?;
-                    if existing.iter().any(|(_, r)| &r.values[pk_idx] == pk_val) {
+                    let duplicate = match (pk_val, primary_key_index_root) {
+                        // Verificación O(log N) usando el B+ Tree automático de la PK.
+                        (Value::Int(k), Some(root_page)) => {
+                            self.db.index_contains_key(root_page, *k)?
+                        }
+                        // Fallback para PK de tipo TEXT/BOOL.
+                        _ => {
+                            let existing = self.db.scan_table(&table_name)?;
+                            existing.iter().any(|(_, r)| &r.values[pk_idx] == pk_val)
+                        }
+                    };
+                    if duplicate {
                         return Err(DbError::ExecutionError(format!(
                             "violación de PRIMARY KEY en '{table_name}': el valor {pk_val} ya existe"
                         )));
@@ -111,29 +136,29 @@ impl Executor {
                 table_name,
                 projection,
                 filter,
+                order_by,
+                limit,
             } => {
-                let scanned = self.db.scan_table(&table_name)?;
-                let columns: Vec<String> = projection.iter().map(|(_, name)| name.clone()).collect();
-                let mut out_rows = Vec::new();
-
-                for (_, row) in scanned {
-                    let matches = match &filter {
-                        Some(expr) => eval_predicate(expr, &row)?,
-                        None => true,
-                    };
-                    if matches {
-                        let projected: Vec<Value> = projection
-                            .iter()
-                            .map(|(idx, _)| row.values[*idx].clone())
-                            .collect();
-                        out_rows.push(projected);
-                    }
-                }
-
-                Ok(ExecutionResult::QueryResult {
-                    columns,
-                    rows: out_rows,
-                })
+                let candidates = self.db.scan_table(&table_name)?;
+                finish_select(candidates, projection, filter.as_ref(), order_by, limit)
+            }
+            Plan::IndexScan {
+                root_page,
+                range,
+                projection,
+                residual_filter,
+                order_by,
+                limit,
+                ..
+            } => {
+                let candidates = self.db.index_scan(root_page, range)?;
+                finish_select(
+                    candidates,
+                    projection,
+                    residual_filter.as_ref(),
+                    order_by,
+                    limit,
+                )
             }
             Plan::Delete { table_name, filter } => {
                 let scanned = self.db.scan_table(&table_name)?;
@@ -155,12 +180,97 @@ impl Executor {
                 Ok(ExecutionResult::Ok)
             }
             Plan::ShowTables => Ok(ExecutionResult::TableList(self.db.table_names())),
+            Plan::Explain(inner) => Ok(ExecutionResult::Explain(inner.describe())),
         }
     }
 
-    /// Expone acceso de solo lectura a la base de datos subyacente (útil para pruebas).
+    /// Expone acceso de solo lectura a la base de datos subyacente (útil para pruebas/benchmarks).
     pub fn database(&self) -> &Database {
         &self.db
+    }
+}
+
+/// Filtra, ordena (`ORDER BY`), trunca (`LIMIT`) y proyecta las filas candidatas.
+///
+/// Ordenamos las filas completas *antes* de proyectar para que `SELECT name FROM users ORDER BY age DESC`
+/// funcione correctamente incluso cuando la columna de ordenamiento no está en `SELECT`.
+fn finish_select(
+    candidates: Vec<(crate::storage::RecordId, Row)>,
+    projection: Vec<(usize, String)>,
+    filter: Option<&BoundExpr>,
+    order_by: Option<BoundOrderBy>,
+    limit: Option<usize>,
+) -> Result<ExecutionResult> {
+    let mut matched_rows = Vec::new();
+    for (_, row) in candidates {
+        let passes = match filter {
+            Some(expr) => eval_predicate(expr, &row)?,
+            None => true,
+        };
+        if passes {
+            matched_rows.push(row);
+        }
+    }
+
+    if let Some(ord) = order_by {
+        matched_rows.sort_by(|a, b| {
+            compare_for_sort(
+                &a.values[ord.column_index],
+                &b.values[ord.column_index],
+                ord.ascending,
+            )
+        });
+    }
+
+    if let Some(max_rows) = limit {
+        matched_rows.truncate(max_rows);
+    }
+
+    let columns: Vec<String> = projection.iter().map(|(_, name)| name.clone()).collect();
+    let out_rows: Vec<Vec<Value>> = matched_rows
+        .into_iter()
+        .map(|row| {
+            projection
+                .iter()
+                .map(|(idx, _)| row.values[*idx].clone())
+                .collect()
+        })
+        .collect();
+
+    Ok(ExecutionResult::QueryResult {
+        columns,
+        rows: out_rows,
+    })
+}
+
+/// Compara dos valores para `ORDER BY` ubicando `NULL` consistentemente al final (`NULLS LAST`).
+fn compare_for_sort(a: &Value, b: &Value, ascending: bool) -> Ordering {
+    match (a, b) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Null, _) => Ordering::Greater,
+        (_, Value::Null) => Ordering::Less,
+        (Value::Int(x), Value::Int(y)) => {
+            if ascending {
+                x.cmp(y)
+            } else {
+                y.cmp(x)
+            }
+        }
+        (Value::Text(x), Value::Text(y)) => {
+            if ascending {
+                x.cmp(y)
+            } else {
+                y.cmp(x)
+            }
+        }
+        (Value::Bool(x), Value::Bool(y)) => {
+            if ascending {
+                x.cmp(y)
+            } else {
+                y.cmp(x)
+            }
+        }
+        _ => Ordering::Equal,
     }
 }
 
@@ -212,7 +322,6 @@ fn eval_expr(expr: &BoundExpr, row: &Row) -> Result<Value> {
 }
 
 fn compare_values(left: &Value, op: BinaryOp, right: &Value) -> Result<Value> {
-    // En SQL estándar, cualquier comparación con NULL produce UNKNOWN (falso en WHERE).
     if matches!(left, Value::Null) || matches!(right, Value::Null) {
         return Ok(Value::Null);
     }

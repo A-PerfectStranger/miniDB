@@ -1,13 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::error::{DbError, Result};
-use crate::parser::{BinaryOp, Expr, Literal, SelectColumns, Statement};
-use crate::storage::{ColumnSchema, Row, TableSchema, TableStore, Value};
+use crate::index::KeyRange;
+use crate::parser::{BinaryOp, DataType, Expr, Literal, OrderByClause, SelectColumns, Statement};
+use crate::storage::{ColumnSchema, PageId, Row, TableSchema, TableStore, Value};
 
 /// Expresión `WHERE` ya resuelta contra el esquema de la tabla.
-///
-/// En lugar de buscar columnas por nombre (`String`) en cada fila durante el escaneo,
-/// el planificador traduce cada columna a su índice numérico (`usize`) una sola vez.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoundExpr {
     Column(usize),
@@ -20,26 +18,50 @@ pub enum BoundExpr {
     },
 }
 
-/// Plan lógico de ejecución validado semánticamente contra el catálogo.
-///
-/// En la Fase 4 el planificador podrá elegir entre [`Plan::SeqScan`] y un nuevo
-/// `Plan::IndexScan` cuando exista un índice B+ Tree utilizable.
+/// Cláusula `ORDER BY` resuelta al índice exacto de columna.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundOrderBy {
+    pub column_index: usize,
+    pub column_name: String,
+    pub ascending: bool,
+}
+
+/// Plan lógico/físico de ejecución validado semánticamente contra el catálogo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
     CreateTable {
         name: String,
         columns: Vec<ColumnSchema>,
     },
+    CreateIndex {
+        name: String,
+        table_name: String,
+        column_index: usize,
+    },
     Insert {
         table_name: String,
         row: Row,
         primary_key_col: Option<usize>,
+        primary_key_index_root: Option<PageId>,
     },
+    /// Escaneo secuencial completo de todas las páginas de la tabla.
     SeqScan {
         table_name: String,
-        /// Pares `(índice_en_fila, nombre_para_cabecera)` en el orden proyectado.
         projection: Vec<(usize, String)>,
         filter: Option<BoundExpr>,
+        order_by: Option<BoundOrderBy>,
+        limit: Option<usize>,
+    },
+    /// Escaneo acelerado por un índice B+ Tree (`O(log N + k)`).
+    IndexScan {
+        table_name: String,
+        index_name: String,
+        root_page: PageId,
+        range: KeyRange,
+        projection: Vec<(usize, String)>,
+        residual_filter: Option<BoundExpr>,
+        order_by: Option<BoundOrderBy>,
+        limit: Option<usize>,
     },
     Delete {
         table_name: String,
@@ -49,15 +71,90 @@ pub enum Plan {
         table_name: String,
     },
     ShowTables,
+    Explain(Box<Plan>),
 }
 
-/// Planificador lógico que transforma un AST ([`Statement`]) en un [`Plan`] validado.
+impl Plan {
+    /// Produce una descripción legible del plan de ejecución para `EXPLAIN`.
+    pub fn describe(&self) -> String {
+        match self {
+            Plan::SeqScan {
+                table_name,
+                filter,
+                order_by,
+                limit,
+                ..
+            } => {
+                let mut parts = vec![format!("SeqScan(table={table_name})")];
+                if filter.is_some() {
+                    parts.push("Filter".into());
+                }
+                if let Some(ord) = order_by {
+                    let dir = if ord.ascending { "ASC" } else { "DESC" };
+                    parts.push(format!("Sort({} {dir})", ord.column_name));
+                }
+                if let Some(n) = limit {
+                    parts.push(format!("Limit({n})"));
+                }
+                parts.join(" -> ")
+            }
+            Plan::IndexScan {
+                table_name,
+                index_name,
+                range,
+                order_by,
+                limit,
+                ..
+            } => {
+                let lo = match range.min {
+                    Some((v, true)) => format!("[{v}"),
+                    Some((v, false)) => format!("({v}"),
+                    None => "(-inf".into(),
+                };
+                let hi = match range.max {
+                    Some((v, true)) => format!("{v}]"),
+                    Some((v, false)) => format!("{v})"),
+                    None => "+inf)".into(),
+                };
+                let mut parts = vec![format!(
+                    "IndexScan(table={table_name}, index={index_name}, range={lo}, {hi})"
+                )];
+                if let Some(ord) = order_by {
+                    let dir = if ord.ascending { "ASC" } else { "DESC" };
+                    parts.push(format!("Sort({} {dir})", ord.column_name));
+                }
+                if let Some(n) = limit {
+                    parts.push(format!("Limit({n})"));
+                }
+                parts.join(" -> ")
+            }
+            Plan::Delete { table_name, .. } => format!("Delete(table={table_name})"),
+            Plan::Insert { table_name, .. } => format!("Insert(table={table_name})"),
+            Plan::CreateTable { name, .. } => format!("CreateTable({name})"),
+            Plan::CreateIndex {
+                name, table_name, ..
+            } => format!("CreateIndex({name} ON {table_name})"),
+            Plan::DropTable { table_name } => format!("DropTable({table_name})"),
+            Plan::ShowTables => "ShowTables".into(),
+            Plan::Explain(inner) => inner.describe(),
+        }
+    }
+}
+
+/// Planificador lógico/físico que transforma un AST ([`Statement`]) en un [`Plan`].
 pub struct Planner;
 
 impl Planner {
     pub fn plan(stmt: Statement, catalog: &TableStore) -> Result<Plan> {
         match stmt {
-            Statement::CreateTable { name, columns } => Self::plan_create_table(name, columns, catalog),
+            Statement::CreateTable { name, columns } => {
+                Self::plan_create_table(name, columns, catalog)
+            }
+            Statement::CreateIndex {
+                name,
+                table,
+                column,
+            } => Self::plan_create_index(name, table, column, catalog),
             Statement::Insert {
                 table,
                 columns,
@@ -67,7 +164,9 @@ impl Planner {
                 columns,
                 table,
                 filter,
-            } => Self::plan_select(columns, table, filter, catalog),
+                order_by,
+                limit,
+            } => Self::plan_select(columns, table, filter, order_by, limit, catalog),
             Statement::Delete { table, filter } => Self::plan_delete(table, filter, catalog),
             Statement::DropTable { name } => {
                 let schema = require_table(catalog, &name)?;
@@ -76,6 +175,10 @@ impl Planner {
                 })
             }
             Statement::ShowTables => Ok(Plan::ShowTables),
+            Statement::Explain(inner) => {
+                let inner_plan = Self::plan(*inner, catalog)?;
+                Ok(Plan::Explain(Box::new(inner_plan)))
+            }
         }
     }
 
@@ -121,6 +224,44 @@ impl Planner {
         Ok(Plan::CreateTable {
             name,
             columns: schema_cols,
+        })
+    }
+
+    fn plan_create_index(
+        name: String,
+        table: String,
+        column: String,
+        catalog: &TableStore,
+    ) -> Result<Plan> {
+        if catalog.has_index_named(&name) {
+            return Err(DbError::ExecutionError(format!(
+                "el índice '{name}' ya existe"
+            )));
+        }
+        let schema = require_table(catalog, &table)?;
+        let (col_idx, col_schema) = schema.find_column(&column).ok_or_else(|| {
+            DbError::ExecutionError(format!(
+                "la columna '{column}' no existe en la tabla '{}'",
+                schema.name
+            ))
+        })?;
+        if col_schema.data_type != DataType::Int {
+            return Err(DbError::ExecutionError(format!(
+                "los índices B+ Tree solo soportan columnas INT (la columna '{}' es {:?})",
+                col_schema.name, col_schema.data_type
+            )));
+        }
+        if schema.find_index_for_column(col_idx).is_some() {
+            return Err(DbError::ExecutionError(format!(
+                "la columna '{}' de la tabla '{}' ya está indexada",
+                col_schema.name, schema.name
+            )));
+        }
+
+        Ok(Plan::CreateIndex {
+            name,
+            table_name: schema.name.clone(),
+            column_index: col_idx,
         })
     }
 
@@ -176,6 +317,7 @@ impl Planner {
         };
 
         let mut primary_key_col = None;
+        let mut primary_key_index_root = None;
         for (idx, (val, col_schema)) in ordered_values.iter().zip(schema.columns.iter()).enumerate() {
             if !val.matches_type(col_schema.data_type) {
                 return Err(DbError::ExecutionError(format!(
@@ -193,6 +335,9 @@ impl Planner {
                     )));
                 }
                 primary_key_col = Some(idx);
+                primary_key_index_root = schema
+                    .find_index_for_column(idx)
+                    .map(|idx_schema| idx_schema.root_page);
             }
         }
 
@@ -200,6 +345,7 @@ impl Planner {
             table_name: schema.name.clone(),
             row: Row::new(ordered_values),
             primary_key_col,
+            primary_key_index_root,
         })
     }
 
@@ -207,6 +353,8 @@ impl Planner {
         columns: SelectColumns,
         table: String,
         filter: Option<Expr>,
+        order_by: Option<OrderByClause>,
+        limit: Option<usize>,
         catalog: &TableStore,
     ) -> Result<Plan> {
         let schema = require_table(catalog, &table)?;
@@ -235,10 +383,45 @@ impl Planner {
 
         let bound_filter = filter.map(|expr| bind_expr(expr, schema)).transpose()?;
 
+        let bound_order_by = order_by
+            .map(|ord| {
+                let (idx, col) = schema.find_column(&ord.column).ok_or_else(|| {
+                    DbError::ExecutionError(format!(
+                        "la columna '{}' de ORDER BY no existe en la tabla '{}'",
+                        ord.column, schema.name
+                    ))
+                })?;
+                Ok::<_, DbError>(BoundOrderBy {
+                    column_index: idx,
+                    column_name: col.name.clone(),
+                    ascending: ord.ascending,
+                })
+            })
+            .transpose()?;
+
+        // Optimización del planificador: si el filtro `WHERE` restringe una columna
+        // indexada con un B+ Tree (por igualdad o rango), elegimos `IndexScan`.
+        if let Some(ref expr) = bound_filter
+            && let Some((idx_schema, range)) = choose_best_index(schema, expr)
+        {
+            return Ok(Plan::IndexScan {
+                table_name: schema.name.clone(),
+                index_name: idx_schema.name.clone(),
+                root_page: idx_schema.root_page,
+                range,
+                projection,
+                residual_filter: bound_filter,
+                order_by: bound_order_by,
+                limit,
+            });
+        }
+
         Ok(Plan::SeqScan {
             table_name: schema.name.clone(),
             projection,
             filter: bound_filter,
+            order_by: bound_order_by,
+            limit,
         })
     }
 
@@ -250,6 +433,136 @@ impl Planner {
             filter: bound_filter,
         })
     }
+}
+
+/// Analiza las conjunciones `AND` del predicado `WHERE` para extraer cotas sobre
+/// columnas `INT` indexadas y elegir el mejor índice B+ Tree disponible.
+fn choose_best_index<'a>(
+    schema: &'a TableSchema,
+    filter: &BoundExpr,
+) -> Option<(&'a crate::storage::IndexSchema, KeyRange)> {
+    if schema.indexes.is_empty() {
+        return None;
+    }
+
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(filter, &mut conjuncts);
+
+    let mut bounds_by_col: HashMap<usize, KeyRange> = HashMap::new();
+    for expr in conjuncts {
+        let Some((col_idx, op, val)) = extract_int_comparison(expr) else {
+            continue;
+        };
+        if schema.find_index_for_column(col_idx).is_none() {
+            continue;
+        }
+        let range = bounds_by_col.entry(col_idx).or_insert(KeyRange {
+            min: None,
+            max: None,
+        });
+        tighten_range(range, op, val);
+    }
+
+    // Preferimos búsqueda puntual (`min == max`) sobre búsquedas por rango abierto.
+    let mut best: Option<(&crate::storage::IndexSchema, KeyRange, u8)> = None;
+    for (col_idx, range) in bounds_by_col {
+        if range.min.is_none() && range.max.is_none() {
+            continue;
+        }
+        let idx_schema = schema.find_index_for_column(col_idx)?;
+        let priority = match (range.min, range.max) {
+            (Some((lo, true)), Some((hi, true))) if lo == hi => 3, // Igualdad exacta `=`
+            (Some(_), Some(_)) => 2,                               // Rango acotado por ambos lados
+            _ => 1,                                                // Rango semi-abierto (`>`, `<`)
+        };
+        if best.is_none_or(|(_, _, best_prio)| priority > best_prio) {
+            best = Some((idx_schema, range, priority));
+        }
+    }
+
+    best.map(|(idx, range, _)| (idx, range))
+}
+
+fn collect_and_conjuncts<'a>(expr: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {
+    match expr {
+        BoundExpr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            collect_and_conjuncts(left, out);
+            collect_and_conjuncts(right, out);
+        }
+        other => out.push(other),
+    }
+}
+
+fn extract_int_comparison(expr: &BoundExpr) -> Option<(usize, BinaryOp, i64)> {
+    let BoundExpr::Binary { left, op, right } = expr else {
+        return None;
+    };
+    if !matches!(
+        op,
+        BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
+    ) {
+        return None;
+    }
+
+    match (left.as_ref(), right.as_ref()) {
+        (BoundExpr::Column(col), BoundExpr::Literal(Value::Int(val))) => Some((*col, *op, *val)),
+        (BoundExpr::Literal(Value::Int(val)), BoundExpr::Column(col)) => {
+            let flipped = match op {
+                BinaryOp::Eq => BinaryOp::Eq,
+                BinaryOp::Lt => BinaryOp::Gt,
+                BinaryOp::LtEq => BinaryOp::GtEq,
+                BinaryOp::Gt => BinaryOp::Lt,
+                BinaryOp::GtEq => BinaryOp::LtEq,
+                _ => return None,
+            };
+            Some((*col, flipped, *val))
+        }
+        _ => None,
+    }
+}
+
+fn tighten_range(range: &mut KeyRange, op: BinaryOp, val: i64) {
+    match op {
+        BinaryOp::Eq => {
+            tighten_min(range, val, true);
+            tighten_max(range, val, true);
+        }
+        BinaryOp::Gt => tighten_min(range, val, false),
+        BinaryOp::GtEq => tighten_min(range, val, true),
+        BinaryOp::Lt => tighten_max(range, val, false),
+        BinaryOp::LtEq => tighten_max(range, val, true),
+        _ => {}
+    }
+}
+
+fn tighten_min(range: &mut KeyRange, val: i64, inclusive: bool) {
+    range.min = match range.min {
+        None => Some((val, inclusive)),
+        Some((cur, cur_inc)) => {
+            if val > cur || (val == cur && !inclusive && cur_inc) {
+                Some((val, inclusive))
+            } else {
+                Some((cur, cur_inc))
+            }
+        }
+    };
+}
+
+fn tighten_max(range: &mut KeyRange, val: i64, inclusive: bool) {
+    range.max = match range.max {
+        None => Some((val, inclusive)),
+        Some((cur, cur_inc)) => {
+            if val < cur || (val == cur && !inclusive && cur_inc) {
+                Some((val, inclusive))
+            } else {
+                Some((cur, cur_inc))
+            }
+        }
+    };
 }
 
 fn require_table<'a>(catalog: &'a TableStore, name: &str) -> Result<&'a TableSchema> {

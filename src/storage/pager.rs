@@ -11,6 +11,9 @@ use crate::error::{DbError, Result};
 /// bloques de SSD/NVMe modernos, minimizando lecturas parciales.
 pub const PAGE_SIZE: usize = 4096;
 
+/// Capacidad por defecto de la caché LRU de páginas (64 páginas = 256 KiB).
+pub const DEFAULT_CACHE_CAPACITY: usize = 64;
+
 /// Identificador lógico de una página dentro del archivo `.db`.
 /// La página `0` siempre está reservada para la cabecera ([`DbHeader`]).
 pub type PageId = u32;
@@ -21,8 +24,18 @@ pub const MAGIC: [u8; 8] = *b"MINIDB01";
 /// Versión actual del formato binario en disco.
 pub const FORMAT_VERSION: u32 = 1;
 
-/// Tamaño en bytes de la cabecera fija serializada al inicio de la página 0.
-const DB_HEADER_SIZE: usize = 28;
+/// Estadísticas observables del Buffer Pool LRU (útiles para pruebas y benchmarks).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    /// Lecturas satisfechas directamente desde RAM sin ir al backend.
+    pub hits: u64,
+    /// Lecturas que obligaron a cargar la página desde disco (o almacenamiento respaldo).
+    pub misses: u64,
+    /// Páginas desalojadas de la caché al alcanzar `cache_capacity`.
+    pub evictions: u64,
+    /// Páginas sucias que debieron escribirse al backend antes de desalojarse.
+    pub dirty_evictions: u64,
+}
 
 /// Metadatos globales de la base de datos almacenados en la página 0.
 ///
@@ -107,7 +120,6 @@ impl DbHeader {
             )));
         }
 
-        let _ = DB_HEADER_SIZE;
         Ok(Self {
             version,
             page_size,
@@ -161,56 +173,77 @@ impl Page {
 struct CachedPage {
     page: Page,
     dirty: bool,
+    /// Marca lógica del último acceso para la política de reemplazo LRU.
+    last_used: u64,
 }
 
 #[derive(Debug)]
 enum PagerBackend {
     File(File),
-    /// Modo `:memory:` — usa exactamente las mismas páginas de 4 KiB sin archivo en disco.
-    Memory,
+    /// Modo `:memory:` con almacenamiento respaldo por página, permitiendo ejercer
+    /// exactamente la misma política de desalojo LRU que en disco.
+    Memory(Vec<Box<[u8; PAGE_SIZE]>>),
 }
 
-/// Gestor de páginas de tamaño fijo sobre un archivo en disco o en memoria.
+/// Gestor de páginas de tamaño fijo con **Buffer Pool LRU** acotado.
 ///
 /// Responsabilidades:
 /// - Traducir `PageId` a desplazamiento en disco (`page_id * PAGE_SIZE`).
-/// - Leer y escribir páginas completas de 4 KiB.
-/// - Mantener en memoria las páginas cargadas con una bandera `dirty` para
-///   escribir solo las modificadas al hacer `flush_all()`.
-/// - Garantizar persistencia con `File::sync_data()`.
+/// - Mantener como máximo `cache_capacity` páginas en RAM, desalojando la página
+///   menos recientemente usada (LRU) cuando el buffer se llena (escribiéndola antes
+///   al backend si está marcada como `dirty`).
+/// - Garantizar persistencia con `File::sync_data()` en `flush_all()`.
 #[derive(Debug)]
 pub struct Pager {
     backend: PagerBackend,
     header: DbHeader,
     pages: HashMap<PageId, CachedPage>,
+    cache_capacity: usize,
+    access_clock: u64,
+    stats: CacheStats,
 }
 
 impl Pager {
-    /// Crea un `Pager` completamente en memoria (sin archivo en disco).
-    ///
-    /// Permite que el modo temporal (`minidb` sin argumentos) comparta el mismo
-    /// motor de páginas, *Slotted Pages*, catálogo y tablas que el modo en disco.
+    /// Crea un `Pager` en memoria con la capacidad LRU por defecto.
     pub fn in_memory() -> Self {
+        Self::in_memory_with_capacity(DEFAULT_CACHE_CAPACITY)
+    }
+
+    /// Crea un `Pager` en memoria con una capacidad LRU explícita (mínimo 2 páginas).
+    pub fn in_memory_with_capacity(capacity: usize) -> Self {
+        let cache_capacity = capacity.max(2);
         let header = DbHeader::new();
         let mut page0 = Page::zeroed(0);
         header.write_to_page(page0.data_mut());
-        let mut pages = HashMap::new();
+        let backing = vec![page0.data.clone()];
+
+        let mut pages = HashMap::with_capacity(cache_capacity);
         pages.insert(
             0,
             CachedPage {
                 page: page0,
                 dirty: false,
+                last_used: 1,
             },
         );
         Self {
-            backend: PagerBackend::Memory,
+            backend: PagerBackend::Memory(backing),
             header,
             pages,
+            cache_capacity,
+            access_clock: 1,
+            stats: CacheStats::default(),
         }
     }
 
-    /// Abre un archivo `.db` existente o crea e inicializa uno nuevo si no existe.
+    /// Abre un archivo `.db` existente o crea uno nuevo con capacidad LRU por defecto.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_capacity(path, DEFAULT_CACHE_CAPACITY)
+    }
+
+    /// Abre un archivo `.db` con una capacidad LRU explícita (mínimo 2 páginas).
+    pub fn open_with_capacity(path: impl AsRef<Path>, capacity: usize) -> Result<Self> {
+        let cache_capacity = capacity.max(2);
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -219,7 +252,7 @@ impl Pager {
             .open(path)?;
 
         let file_len = file.metadata()?.len();
-        let mut pages = HashMap::new();
+        let mut pages = HashMap::with_capacity(cache_capacity);
 
         let header = if file_len == 0 {
             let header = DbHeader::new();
@@ -232,6 +265,7 @@ impl Pager {
                 CachedPage {
                     page: page0,
                     dirty: false,
+                    last_used: 1,
                 },
             );
             header
@@ -258,6 +292,7 @@ impl Pager {
                 CachedPage {
                     page: page0,
                     dirty: false,
+                    last_used: 1,
                 },
             );
             header
@@ -267,6 +302,9 @@ impl Pager {
             backend: PagerBackend::File(file),
             header,
             pages,
+            cache_capacity,
+            access_clock: 1,
+            stats: CacheStats::default(),
         })
     }
 
@@ -280,6 +318,11 @@ impl Pager {
         self.header.page_count
     }
 
+    /// Capacidad máxima de páginas simultáneas en la caché LRU.
+    pub fn cache_capacity(&self) -> usize {
+        self.cache_capacity
+    }
+
     /// Cantidad de páginas actualmente residentes en la caché en memoria.
     pub fn cached_page_count(&self) -> usize {
         self.pages.len()
@@ -288,6 +331,11 @@ impl Pager {
     /// Cantidad de páginas con cambios pendientes por escribir a disco.
     pub fn dirty_page_count(&self) -> usize {
         self.pages.values().filter(|entry| entry.dirty).count()
+    }
+
+    /// Estadísticas acumuladas del Buffer Pool LRU (`hits`, `misses`, `evictions`).
+    pub fn stats(&self) -> CacheStats {
+        self.stats
     }
 
     /// Actualiza el puntero `first_data_page` en la cabecera y marca la página 0 como sucia.
@@ -319,37 +367,53 @@ impl Pager {
             DbError::CorruptData("se alcanzó el límite máximo de páginas (u32::MAX)".into())
         })?;
 
+        self.evict_if_full(None)?;
+
+        let new_page = Page::zeroed(new_id);
+        if let PagerBackend::Memory(store) = &mut self.backend {
+            store.push(new_page.data.clone());
+        }
+
         self.header.page_count = next_count;
+        let tick = self.next_tick();
         self.pages.insert(
             new_id,
             CachedPage {
-                page: Page::zeroed(new_id),
+                page: new_page,
                 dirty: true,
+                last_used: tick,
             },
         );
         self.sync_header_into_page0()?;
         Ok(new_id)
     }
 
-    /// Lee una página de forma inmutable, cargándola desde disco si aún no está en memoria.
+    /// Lee una página de forma inmutable, cargándola desde el backend si hay cache miss.
     pub fn read_page(&mut self, page_id: PageId) -> Result<&Page> {
         self.ensure_loaded(page_id)?;
-        Ok(&self.pages.get(&page_id).expect("página recién cargada").page)
+        let tick = self.next_tick();
+        let entry = self
+            .pages
+            .get_mut(&page_id)
+            .expect("página recién cargada");
+        entry.last_used = tick;
+        Ok(&entry.page)
     }
 
     /// Obtiene acceso mutable a una página y la marca automáticamente como `dirty`.
     pub fn read_page_mut(&mut self, page_id: PageId) -> Result<&mut Page> {
         self.ensure_loaded(page_id)?;
+        let tick = self.next_tick();
         let entry = self
             .pages
             .get_mut(&page_id)
             .expect("página recién cargada");
         entry.dirty = true;
+        entry.last_used = tick;
         Ok(&mut entry.page)
     }
 
-    /// Escribe en disco todas las páginas marcadas como `dirty` y ejecuta `sync_data()`.
-    /// En modo en memoria, simplemente limpia las banderas `dirty`.
+    /// Escribe al backend todas las páginas marcadas como `dirty` y ejecuta `sync_data()`.
     pub fn flush_all(&mut self) -> Result<()> {
         let mut dirty_ids: Vec<PageId> = self
             .pages
@@ -361,20 +425,21 @@ impl Pager {
             return Ok(());
         }
 
+        dirty_ids.sort_unstable();
+        let has_page0 = dirty_ids.first() == Some(&0);
+
         match &mut self.backend {
-            PagerBackend::Memory => {
-                for id in dirty_ids {
-                    if let Some(entry) = self.pages.get_mut(&id) {
-                        entry.dirty = false;
-                    }
+            PagerBackend::Memory(store) => {
+                for &id in &dirty_ids {
+                    let entry = self.pages.get_mut(&id).expect("página dirty existe");
+                    write_memory_page(store, id, entry.page.data());
+                    entry.dirty = false;
                 }
                 Ok(())
             }
             PagerBackend::File(file) => {
                 // Escribir primero páginas de datos en orden creciente y al final
                 // la página 0 (cabecera) para minimizar inconsistencias si hay un corte.
-                dirty_ids.sort_unstable();
-                let has_page0 = dirty_ids.first() == Some(&0);
                 for &id in dirty_ids.iter().filter(|&&id| id != 0) {
                     let entry = self.pages.get_mut(&id).expect("página dirty existe");
                     write_raw_page(file, id, entry.page.data())?;
@@ -392,6 +457,11 @@ impl Pager {
         }
     }
 
+    fn next_tick(&mut self) -> u64 {
+        self.access_clock += 1;
+        self.access_clock
+    }
+
     fn ensure_loaded(&mut self, page_id: PageId) -> Result<()> {
         if page_id >= self.header.page_count {
             return Err(DbError::CorruptData(format!(
@@ -399,19 +469,73 @@ impl Pager {
                 self.header.page_count
             )));
         }
-        if !self.pages.contains_key(&page_id) {
+        if self.pages.contains_key(&page_id) {
+            self.stats.hits += 1;
+            return Ok(());
+        }
+
+        self.stats.misses += 1;
+        self.evict_if_full(Some(page_id))?;
+
+        let page = match &mut self.backend {
+            PagerBackend::File(file) => read_raw_page(file, page_id)?,
+            PagerBackend::Memory(store) => {
+                let raw = store.get(page_id as usize).ok_or_else(|| {
+                    DbError::CorruptData(format!("página en memoria inexistente: {page_id}"))
+                })?;
+                Page {
+                    id: page_id,
+                    data: raw.clone(),
+                }
+            }
+        };
+
+        let tick = self.next_tick();
+        self.pages.insert(
+            page_id,
+            CachedPage {
+                page,
+                dirty: false,
+                last_used: tick,
+            },
+        );
+        Ok(())
+    }
+
+    /// Si la caché alcanzó `cache_capacity`, desaloja la página menos recientemente usada
+    /// (manteniendo fija la página 0 de cabecera). Si la víctima está `dirty`, la escribe
+    /// al backend antes de expulsarla de RAM (*write-back*).
+    fn evict_if_full(&mut self, protected: Option<PageId>) -> Result<()> {
+        if self.pages.len() < self.cache_capacity {
+            return Ok(());
+        }
+
+        let victim_id = self
+            .pages
+            .iter()
+            .filter(|&(&id, _)| id != 0 && Some(id) != protected)
+            .min_by_key(|&(_, entry)| entry.last_used)
+            .map(|(&id, _)| id);
+
+        let Some(victim_id) = victim_id else {
+            return Ok(());
+        };
+
+        let victim = self.pages.remove(&victim_id).expect("víctima existe");
+        self.stats.evictions += 1;
+
+        if victim.dirty {
+            self.stats.dirty_evictions += 1;
             match &mut self.backend {
                 PagerBackend::File(file) => {
-                    let page = read_raw_page(file, page_id)?;
-                    self.pages.insert(page_id, CachedPage { page, dirty: false });
+                    write_raw_page(file, victim_id, victim.page.data())?;
                 }
-                PagerBackend::Memory => {
-                    return Err(DbError::CorruptData(format!(
-                        "página en memoria inexistente: {page_id}"
-                    )));
+                PagerBackend::Memory(store) => {
+                    write_memory_page(store, victim_id, victim.page.data());
                 }
             }
         }
+
         Ok(())
     }
 
@@ -421,6 +545,14 @@ impl Pager {
         header.write_to_page(page0.data_mut());
         Ok(())
     }
+}
+
+fn write_memory_page(store: &mut Vec<Box<[u8; PAGE_SIZE]>>, page_id: PageId, data: &[u8; PAGE_SIZE]) {
+    let idx = page_id as usize;
+    if idx >= store.len() {
+        store.resize_with(idx + 1, || Box::new([0u8; PAGE_SIZE]));
+    }
+    store[idx].copy_from_slice(data);
 }
 
 fn read_raw_page(file: &mut File, page_id: PageId) -> Result<Page> {
@@ -469,6 +601,49 @@ mod tests {
     }
 
     #[test]
+    fn lru_buffer_pool_evicts_least_recently_used_and_preserves_dirty_writes() {
+        let path = temp_db_path("lru_eviction");
+        let _ = fs::remove_file(&path);
+
+        // Capacidad de solo 4 páginas (página 0 fija + 3 páginas de datos simultáneas)
+        {
+            let mut pager = Pager::open_with_capacity(&path, 4).unwrap();
+            let mut ids = Vec::new();
+            for i in 1..=8u8 {
+                let id = pager.allocate_page().unwrap();
+                pager.read_page_mut(id).unwrap().data_mut()[0] = i * 10;
+                ids.push(id);
+                assert!(
+                    pager.cached_page_count() <= 4,
+                    "la caché nunca debe superar cache_capacity"
+                );
+            }
+
+            assert!(pager.stats().evictions >= 5);
+            assert!(pager.stats().dirty_evictions >= 5);
+
+            // Releer todas las páginas (algunas desde disco por eviction) y verificar datos intactos
+            for (idx, &id) in ids.iter().enumerate() {
+                let val = pager.read_page(id).unwrap().data()[0];
+                assert_eq!(val, ((idx as u8) + 1) * 10);
+            }
+            assert!(pager.stats().misses > 0);
+            pager.flush_all().unwrap();
+        }
+
+        // Reabrir desde cero y confirmar persistencia de las 8 páginas
+        {
+            let mut pager = Pager::open_with_capacity(&path, 3).unwrap();
+            assert_eq!(pager.page_count(), 9);
+            for i in 1..=8u32 {
+                assert_eq!(pager.read_page(i).unwrap().data()[0], (i as u8) * 10);
+            }
+        }
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn creates_allocates_flushes_and_reopens_pages() {
         let path = temp_db_path("basic");
         let _ = fs::remove_file(&path);
@@ -488,7 +663,6 @@ mod tests {
             assert_eq!(pager.dirty_page_count(), 0);
         }
 
-        // Verificar que el archivo tiene exactamente 2 páginas (8192 bytes)
         assert_eq!(fs::metadata(&path).unwrap().len(), (2 * PAGE_SIZE) as u64);
 
         {
@@ -525,7 +699,6 @@ mod tests {
             let _ = pager.allocate_page().unwrap();
             pager.flush_all().unwrap();
         }
-        // Truncar a 1 sola página mientras la cabecera afirma que hay 2
         let file = OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(PAGE_SIZE as u64).unwrap();
 

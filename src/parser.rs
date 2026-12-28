@@ -61,12 +61,24 @@ pub enum SelectColumns {
     Named(Vec<String>),
 }
 
+/// Cláusula `ORDER BY <columna> [ASC | DESC]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderByClause {
+    pub column: String,
+    pub ascending: bool,
+}
+
 /// Árbol de sintaxis abstracta (AST) de una sentencia SQL completa.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Statement {
     CreateTable {
         name: String,
         columns: Vec<ColumnDef>,
+    },
+    CreateIndex {
+        name: String,
+        table: String,
+        column: String,
     },
     Insert {
         table: String,
@@ -77,6 +89,8 @@ pub enum Statement {
         columns: SelectColumns,
         table: String,
         filter: Option<Expr>,
+        order_by: Option<OrderByClause>,
+        limit: Option<usize>,
     },
     Delete {
         table: String,
@@ -86,13 +100,10 @@ pub enum Statement {
         name: String,
     },
     ShowTables,
+    Explain(Box<Statement>),
 }
 
 /// Analizador sintáctico de descenso recursivo (*Recursive Descent Parser*).
-///
-/// Cada regla de la gramática SQL corresponde a un método propio (`parse_select`,
-/// `parse_expr`, `parse_and`, `parse_comparison`, etc.), lo que hace que la
-/// precedencia de operadores sea explícita y fácil de extender.
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -112,25 +123,8 @@ impl Parser {
 
     /// Analiza una sentencia SQL (con punto y coma opcional al final).
     pub fn parse_statement(&mut self) -> Result<Statement> {
-        let stmt = match self.peek_kind() {
-            TokenKind::Keyword(Keyword::Create) => self.parse_create_table()?,
-            TokenKind::Keyword(Keyword::Insert) => self.parse_insert()?,
-            TokenKind::Keyword(Keyword::Select) => self.parse_select()?,
-            TokenKind::Keyword(Keyword::Delete) => self.parse_delete()?,
-            TokenKind::Keyword(Keyword::Drop) => self.parse_drop_table()?,
-            TokenKind::Keyword(Keyword::Show) => self.parse_show_tables()?,
-            TokenKind::Eof => {
-                return Err(DbError::SyntaxError("consulta SQL vacía".into()));
-            }
-            other => {
-                return Err(DbError::SyntaxError(format!(
-                    "sentencia SQL inesperada cerca de {other:?} en la posición {}",
-                    self.current().position
-                )));
-            }
-        };
+        let stmt = self.parse_statement_inner()?;
 
-        // Consumir `;` opcional al final de la sentencia.
         if self.peek_kind() == &TokenKind::Semicolon {
             self.advance();
         }
@@ -145,8 +139,40 @@ impl Parser {
         Ok(stmt)
     }
 
-    fn parse_create_table(&mut self) -> Result<Statement> {
+    fn parse_statement_inner(&mut self) -> Result<Statement> {
+        match self.peek_kind() {
+            TokenKind::Keyword(Keyword::Create) => self.parse_create(),
+            TokenKind::Keyword(Keyword::Insert) => self.parse_insert(),
+            TokenKind::Keyword(Keyword::Select) => self.parse_select(),
+            TokenKind::Keyword(Keyword::Delete) => self.parse_delete(),
+            TokenKind::Keyword(Keyword::Drop) => self.parse_drop_table(),
+            TokenKind::Keyword(Keyword::Show) => self.parse_show_tables(),
+            TokenKind::Keyword(Keyword::Explain) => {
+                self.advance();
+                let inner = self.parse_statement_inner()?;
+                Ok(Statement::Explain(Box::new(inner)))
+            }
+            TokenKind::Eof => Err(DbError::SyntaxError("consulta SQL vacía".into())),
+            other => Err(DbError::SyntaxError(format!(
+                "sentencia SQL inesperada cerca de {other:?} en la posición {}",
+                self.current().position
+            ))),
+        }
+    }
+
+    fn parse_create(&mut self) -> Result<Statement> {
         self.expect_keyword(Keyword::Create)?;
+        match self.peek_kind() {
+            TokenKind::Keyword(Keyword::Table) => self.parse_create_table_body(),
+            TokenKind::Keyword(Keyword::Index) => self.parse_create_index_body(),
+            other => Err(DbError::SyntaxError(format!(
+                "se esperaba TABLE o INDEX después de CREATE, se encontró {other:?} en la posición {}",
+                self.current().position
+            ))),
+        }
+    }
+
+    fn parse_create_table_body(&mut self) -> Result<Statement> {
         self.expect_keyword(Keyword::Table)?;
         let name = self.expect_identifier("nombre de tabla")?;
         self.expect_token(&TokenKind::LParen, "'('")?;
@@ -179,6 +205,21 @@ impl Parser {
         Ok(Statement::CreateTable { name, columns })
     }
 
+    fn parse_create_index_body(&mut self) -> Result<Statement> {
+        self.expect_keyword(Keyword::Index)?;
+        let name = self.expect_identifier("nombre de índice")?;
+        self.expect_keyword(Keyword::On)?;
+        let table = self.expect_identifier("nombre de tabla")?;
+        self.expect_token(&TokenKind::LParen, "'('")?;
+        let column = self.expect_identifier("nombre de columna")?;
+        self.expect_token(&TokenKind::RParen, "')'")?;
+        Ok(Statement::CreateIndex {
+            name,
+            table,
+            column,
+        })
+    }
+
     fn parse_data_type(&mut self) -> Result<DataType> {
         match self.peek_kind() {
             TokenKind::Keyword(Keyword::Int) => {
@@ -205,7 +246,6 @@ impl Parser {
         self.expect_keyword(Keyword::Into)?;
         let table = self.expect_identifier("nombre de tabla")?;
 
-        // Lista opcional de columnas: `INSERT INTO users (id, name) VALUES (...)`
         let columns = if self.peek_kind() == &TokenKind::LParen {
             self.advance();
             let mut cols = Vec::new();
@@ -273,10 +313,50 @@ impl Parser {
             None
         };
 
+        let order_by = if self.peek_kind() == &TokenKind::Keyword(Keyword::Order) {
+            self.advance();
+            self.expect_keyword(Keyword::By)?;
+            let column = self.expect_identifier("columna para ORDER BY")?;
+            let ascending = match self.peek_kind() {
+                TokenKind::Keyword(Keyword::Asc) => {
+                    self.advance();
+                    true
+                }
+                TokenKind::Keyword(Keyword::Desc) => {
+                    self.advance();
+                    false
+                }
+                _ => true,
+            };
+            Some(OrderByClause { column, ascending })
+        } else {
+            None
+        };
+
+        let limit = if self.peek_kind() == &TokenKind::Keyword(Keyword::Limit) {
+            let pos = self.current().position;
+            self.advance();
+            match self.peek_kind().clone() {
+                TokenKind::Integer(n) if n >= 0 => {
+                    self.advance();
+                    Some(n as usize)
+                }
+                other => {
+                    return Err(DbError::SyntaxError(format!(
+                        "LIMIT requiere un entero no negativo, se encontró {other:?} en la posición {pos}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Statement::Select {
             columns,
             table,
             filter,
+            order_by,
+            limit,
         })
     }
 
@@ -307,9 +387,6 @@ impl Parser {
         self.expect_keyword(Keyword::Tables)?;
         Ok(Statement::ShowTables)
     }
-
-    // Precedencia de expresiones (de menor a mayor):
-    //   OR -> AND -> NOT -> Comparación (=, !=, <, <=, >, >=) -> Primaria
 
     fn parse_expr(&mut self) -> Result<Expr> {
         self.parse_or()
@@ -545,6 +622,40 @@ mod tests {
     }
 
     #[test]
+    fn parses_create_index_order_by_limit_and_explain() {
+        assert_eq!(
+            Parser::parse_sql("CREATE INDEX idx_age ON users (age);").unwrap(),
+            Statement::CreateIndex {
+                name: "idx_age".into(),
+                table: "users".into(),
+                column: "age".into(),
+            }
+        );
+
+        let stmt = Parser::parse_sql(
+            "EXPLAIN SELECT name FROM users WHERE age > 18 ORDER BY age DESC LIMIT 5;",
+        )
+        .unwrap();
+        assert_eq!(
+            stmt,
+            Statement::Explain(Box::new(Statement::Select {
+                columns: SelectColumns::Named(vec!["name".into()]),
+                table: "users".into(),
+                filter: Some(Expr::Binary {
+                    left: Box::new(Expr::Column("age".into())),
+                    op: BinaryOp::Gt,
+                    right: Box::new(Expr::Literal(Literal::Int(18))),
+                }),
+                order_by: Some(OrderByClause {
+                    column: "age".into(),
+                    ascending: false,
+                }),
+                limit: Some(5),
+            }))
+        );
+    }
+
+    #[test]
     fn parses_insert_with_negative_int_and_null() {
         let stmt =
             Parser::parse_sql("INSERT INTO items (id, label, delta) VALUES (1, NULL, -42);")
@@ -561,7 +672,6 @@ mod tests {
 
     #[test]
     fn parses_select_with_operator_precedence() {
-        // `AND` debe ligar más fuerte que `OR`: `a = 1 OR (b = 2 AND c > 3)`
         let stmt =
             Parser::parse_sql("SELECT name FROM users WHERE a = 1 OR b = 2 AND c > 3;").unwrap();
         assert_eq!(
@@ -590,6 +700,8 @@ mod tests {
                         }),
                     }),
                 }),
+                order_by: None,
+                limit: None,
             }
         );
     }
