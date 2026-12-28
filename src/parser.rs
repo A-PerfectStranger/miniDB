@@ -100,6 +100,9 @@ pub enum Statement {
         name: String,
     },
     ShowTables,
+    Begin,
+    Commit,
+    Rollback,
     Explain(Box<Statement>),
 }
 
@@ -147,6 +150,21 @@ impl Parser {
             TokenKind::Keyword(Keyword::Delete) => self.parse_delete(),
             TokenKind::Keyword(Keyword::Drop) => self.parse_drop_table(),
             TokenKind::Keyword(Keyword::Show) => self.parse_show_tables(),
+            TokenKind::Keyword(Keyword::Begin) => {
+                self.advance();
+                if self.peek_kind() == &TokenKind::Keyword(Keyword::Transaction) {
+                    self.advance();
+                }
+                Ok(Statement::Begin)
+            }
+            TokenKind::Keyword(Keyword::Commit) => {
+                self.advance();
+                Ok(Statement::Commit)
+            }
+            TokenKind::Keyword(Keyword::Rollback) => {
+                self.advance();
+                Ok(Statement::Rollback)
+            }
             TokenKind::Keyword(Keyword::Explain) => {
                 self.advance();
                 let inner = self.parse_statement_inner()?;

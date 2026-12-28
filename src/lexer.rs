@@ -34,6 +34,10 @@ pub enum Keyword {
     Index,
     On,
     Explain,
+    Begin,
+    Commit,
+    Rollback,
+    Transaction,
 }
 
 /// Tipos de tokens que produce el analizador léxico.
@@ -319,6 +323,10 @@ fn keyword_from_str(s: &str) -> Option<Keyword> {
         "INDEX" => Some(Keyword::Index),
         "ON" => Some(Keyword::On),
         "EXPLAIN" => Some(Keyword::Explain),
+        "BEGIN" => Some(Keyword::Begin),
+        "COMMIT" => Some(Keyword::Commit),
+        "ROLLBACK" => Some(Keyword::Rollback),
+        "TRANSACTION" => Some(Keyword::Transaction),
         _ => None,
     }
 }

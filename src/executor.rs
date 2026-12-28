@@ -180,6 +180,18 @@ impl Executor {
                 Ok(ExecutionResult::Ok)
             }
             Plan::ShowTables => Ok(ExecutionResult::TableList(self.db.table_names())),
+            Plan::Begin => {
+                self.db.begin_transaction()?;
+                Ok(ExecutionResult::Ok)
+            }
+            Plan::Commit => {
+                self.db.commit_transaction()?;
+                Ok(ExecutionResult::Ok)
+            }
+            Plan::Rollback => {
+                self.db.rollback_transaction()?;
+                Ok(ExecutionResult::Ok)
+            }
             Plan::Explain(inner) => Ok(ExecutionResult::Explain(inner.describe())),
         }
     }
@@ -187,6 +199,11 @@ impl Executor {
     /// Expone acceso de solo lectura a la base de datos subyacente (útil para pruebas/benchmarks).
     pub fn database(&self) -> &Database {
         &self.db
+    }
+
+    /// Expone acceso mutable a la base de datos subyacente (útil para pruebas de crash recovery).
+    pub fn database_mut(&mut self) -> &mut Database {
+        &mut self.db
     }
 }
 

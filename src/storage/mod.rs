@@ -9,6 +9,7 @@ use std::path::Path;
 
 use crate::error::{DbError, Result};
 use crate::index::KeyRange;
+use crate::transactions::RecoveryReport;
 
 pub use disk_kv::DiskKvStore;
 pub use pager::{CacheStats, DEFAULT_CACHE_CAPACITY, DbHeader, PAGE_SIZE, Page, PageId, Pager};
@@ -23,35 +24,28 @@ pub struct MemoryStore {
 }
 
 impl MemoryStore {
-    /// Crea un almacén vacío en memoria.
     pub fn new() -> Self {
         Self {
             data: HashMap::new(),
         }
     }
 
-    /// Inserta o actualiza el valor de `key`.
-    /// Devuelve el valor anterior si la clave ya existía.
     pub fn set(&mut self, key: String, value: String) -> Option<String> {
         self.data.insert(key, value)
     }
 
-    /// Obtiene una referencia inmutable al valor asociado a `key`, sin copiar memoria.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.data.get(key).map(String::as_str)
     }
 
-    /// Elimina `key` del almacén. Devuelve `true` si la clave existía.
     pub fn delete(&mut self, key: &str) -> bool {
         self.data.remove(key).is_some()
     }
 
-    /// Cantidad de entradas almacenadas actualmente.
     pub fn len(&self) -> usize {
         self.data.len()
     }
 
-    /// Indica si el almacén no contiene entradas.
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
@@ -59,9 +53,10 @@ impl MemoryStore {
 
 /// Motor de almacenamiento unificado de `miniDB`.
 ///
-/// Un único [`Pager`] con caché LRU administra de forma segura:
+/// Un único [`Pager`] con caché LRU y WAL administra de forma atómica:
 /// - Páginas KV (Fases 1–2, `header.first_data_page`)
 /// - Catálogo, tablas SQL y sus índices B+ Tree (Fases 3–4, `header.catalog_page`)
+/// - Transacciones `BEGIN` / `COMMIT` / `ROLLBACK` con recuperación tras fallos.
 #[derive(Debug)]
 pub struct Database {
     pager: Pager,
@@ -95,40 +90,7 @@ impl Database {
     /// Abre una base de datos especificando la capacidad máxima del Buffer Pool LRU.
     pub fn open_with_cache_capacity(path: impl AsRef<Path>, cache_capacity: usize) -> Result<Self> {
         let mut pager = Pager::open_with_capacity(path, cache_capacity)?;
-
-        // Cargar cadena KV (si existe)
-        let mut kv_index = HashMap::new();
-        let mut kv_page_chain = Vec::new();
-        let mut visited = HashSet::new();
-        let mut current = pager.header().first_data_page;
-
-        while current != 0 {
-            if !visited.insert(current) {
-                return Err(DbError::CorruptData(format!(
-                    "ciclo detectado en la cadena de páginas KV en la página {current}"
-                )));
-            }
-            let page = pager.read_page(current)?;
-            SlottedPage::validate(page.data())?;
-            for (slot_id, raw) in SlottedPage::live_records(page.data())? {
-                let record = KvRecord::decode(raw)?;
-                let rid = RecordId {
-                    page_id: current,
-                    slot_id,
-                };
-                if kv_index.insert(record.key.clone(), rid).is_some() {
-                    return Err(DbError::CorruptData(format!(
-                        "clave KV duplicada en disco: '{}'",
-                        record.key
-                    )));
-                }
-            }
-            let next = SlottedPage::next_page(page.data());
-            kv_page_chain.push(current);
-            current = next;
-        }
-
-        // Cargar catálogo, tablas SQL e índices B+ Tree
+        let (kv_index, kv_page_chain) = load_kv_state(&mut pager)?;
         let tables = TableStore::load(&mut pager)?;
 
         Ok(Self {
@@ -137,6 +99,42 @@ impl Database {
             kv_page_chain,
             tables,
         })
+    }
+
+    // --- Transacciones y Recuperación (Fase 4B) ---
+
+    pub fn begin_transaction(&mut self) -> Result<()> {
+        self.pager.begin_transaction()
+    }
+
+    pub fn commit_transaction(&mut self) -> Result<()> {
+        self.pager.commit_transaction()
+    }
+
+    /// Revierte todas las operaciones de la transacción activa (SQL y KV) y
+    /// recarga el catálogo e índices desde el último estado confirmado.
+    pub fn rollback_transaction(&mut self) -> Result<()> {
+        self.pager.rollback_transaction()?;
+        let (kv_index, kv_page_chain) = load_kv_state(&mut self.pager)?;
+        let tables = TableStore::load(&mut self.pager)?;
+        self.kv_index = kv_index;
+        self.kv_page_chain = kv_page_chain;
+        self.tables = tables;
+        Ok(())
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        self.pager.in_transaction()
+    }
+
+    pub fn last_recovery(&self) -> RecoveryReport {
+        self.pager.last_recovery()
+    }
+
+    /// Confirma la transacción únicamente en el WAL (sin tocar `.db` ni hacer checkpoint)
+    /// para probar recuperación real tras apagón inesperado.
+    pub fn commit_to_wal_only_for_crash_test(&mut self) -> Result<()> {
+        self.pager.commit_to_wal_only_for_crash_test()
     }
 
     // --- Operaciones KV (Fases 1 y 2) ---
@@ -278,6 +276,41 @@ impl Database {
     pub fn cache_stats(&self) -> CacheStats {
         self.pager.stats()
     }
+}
+
+fn load_kv_state(pager: &mut Pager) -> Result<(HashMap<String, RecordId>, Vec<PageId>)> {
+    let mut kv_index = HashMap::new();
+    let mut kv_page_chain = Vec::new();
+    let mut visited = HashSet::new();
+    let mut current = pager.header().first_data_page;
+
+    while current != 0 {
+        if !visited.insert(current) {
+            return Err(DbError::CorruptData(format!(
+                "ciclo detectado en la cadena de páginas KV en la página {current}"
+            )));
+        }
+        let page = pager.read_page(current)?;
+        SlottedPage::validate(page.data())?;
+        for (slot_id, raw) in SlottedPage::live_records(page.data())? {
+            let record = KvRecord::decode(raw)?;
+            let rid = RecordId {
+                page_id: current,
+                slot_id,
+            };
+            if kv_index.insert(record.key.clone(), rid).is_some() {
+                return Err(DbError::CorruptData(format!(
+                    "clave KV duplicada en disco: '{}'",
+                    record.key
+                )));
+            }
+        }
+        let next = SlottedPage::next_page(page.data());
+        kv_page_chain.push(current);
+        current = next;
+    }
+
+    Ok((kv_index, kv_page_chain))
 }
 
 #[cfg(test)]

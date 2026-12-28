@@ -167,7 +167,8 @@ fn looks_like_sql(trimmed: &str) -> bool {
     };
     let first_upper = first.trim_end_matches(';').to_ascii_uppercase();
     match first_upper.as_str() {
-        "CREATE" | "INSERT" | "SELECT" | "DROP" | "SHOW" | "EXPLAIN" => true,
+        "CREATE" | "INSERT" | "SELECT" | "DROP" | "SHOW" | "EXPLAIN" | "BEGIN" | "COMMIT"
+        | "ROLLBACK" => true,
         // `DELETE FROM tabla ...` es SQL; `DELETE clave` es KV.
         "DELETE" => parts
             .next()

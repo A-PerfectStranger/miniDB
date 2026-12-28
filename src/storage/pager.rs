@@ -4,6 +4,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::error::{DbError, Result};
+use crate::transactions::{RecoveryReport, Wal, wal_path_for};
 
 /// Tamaño fijo de cada página en disco y en memoria: 4 KiB (4096 bytes).
 ///
@@ -38,14 +39,6 @@ pub struct CacheStats {
 }
 
 /// Metadatos globales de la base de datos almacenados en la página 0.
-///
-/// Distribución binaria (Little-Endian):
-/// - `0..8`:   `magic` (`"MINIDB01"`)
-/// - `8..12`:  `version` (`u32`)
-/// - `12..16`: `page_size` (`u32`)
-/// - `16..20`: `page_count` (`u32`, incluye la página 0)
-/// - `20..24`: `first_data_page` (`u32`, `0` si aún no hay páginas de datos KV)
-/// - `24..28`: `catalog_page` (`u32`, `0` si aún no hay catálogo de tablas SQL)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DbHeader {
     pub version: u32,
@@ -136,11 +129,7 @@ impl Default for DbHeader {
     }
 }
 
-/// Representación en memoria de una página de 4 KiB.
-///
-/// Usamos `Box<[u8; PAGE_SIZE]>` en lugar de `[u8; PAGE_SIZE]` directo en el
-/// stack para evitar mover o copiar 4 KiB en cada llamada a función y prevenir
-/// desbordamientos de pila cuando manejemos muchas páginas.
+/// Representación en memoria de una página de 4 KiB alojada en el heap.
 #[derive(Debug, Clone)]
 pub struct Page {
     id: PageId,
@@ -179,20 +168,18 @@ struct CachedPage {
 
 #[derive(Debug)]
 enum PagerBackend {
-    File(File),
-    /// Modo `:memory:` con almacenamiento respaldo por página, permitiendo ejercer
-    /// exactamente la misma política de desalojo LRU que en disco.
+    File { file: File, wal: Wal },
+    /// Modo `:memory:` con almacenamiento respaldo por página.
     Memory(Vec<Box<[u8; PAGE_SIZE]>>),
 }
 
-/// Gestor de páginas de tamaño fijo con **Buffer Pool LRU** acotado.
+/// Gestor de páginas de 4 KiB con **Buffer Pool LRU**, **WAL** y transacciones **NO-STEAL**.
 ///
-/// Responsabilidades:
-/// - Traducir `PageId` a desplazamiento en disco (`page_id * PAGE_SIZE`).
-/// - Mantener como máximo `cache_capacity` páginas en RAM, desalojando la página
-///   menos recientemente usada (LRU) cuando el buffer se llena (escribiéndola antes
-///   al backend si está marcada como `dirty`).
-/// - Garantizar persistencia con `File::sync_data()` en `flush_all()`.
+/// - Fuera de una transacción explícita, cada `flush_all()` registra las páginas
+///   modificadas en el WAL (`sync_data`), las aplica al `.db` (`sync_data`) y hace `checkpoint()`.
+/// - Dentro de una transacción (`BEGIN`), las páginas sucias se retienen en RAM
+///   (*NO-STEAL*) y `flush_all()` difiere la escritura hasta `COMMIT`, permitiendo
+///   `ROLLBACK` atómico al instante y commits de múltiples operaciones en una sola entrada WAL.
 #[derive(Debug)]
 pub struct Pager {
     backend: PagerBackend,
@@ -201,6 +188,8 @@ pub struct Pager {
     cache_capacity: usize,
     access_clock: u64,
     stats: CacheStats,
+    in_transaction: bool,
+    last_recovery: RecoveryReport,
 }
 
 impl Pager {
@@ -233,6 +222,8 @@ impl Pager {
             cache_capacity,
             access_clock: 1,
             stats: CacheStats::default(),
+            in_transaction: false,
+            last_recovery: RecoveryReport::default(),
         }
     }
 
@@ -241,15 +232,22 @@ impl Pager {
         Self::open_with_capacity(path, DEFAULT_CACHE_CAPACITY)
     }
 
-    /// Abre un archivo `.db` con una capacidad LRU explícita (mínimo 2 páginas).
+    /// Abre un archivo `.db`, ejecuta primero recuperación WAL si había transacciones
+    /// pendientes tras un fallo y configura el Buffer Pool LRU con `capacity`.
     pub fn open_with_capacity(path: impl AsRef<Path>, capacity: usize) -> Result<Self> {
+        let db_path = path.as_ref();
+        let wal_path = wal_path_for(db_path);
+
+        // Fase de Crash Recovery: si existe un `.wal` con commits pendientes, los reaplicamos antes de abrir.
+        let last_recovery = Wal::recover_into_db_file(db_path, &wal_path)?;
+
         let cache_capacity = capacity.max(2);
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(path)?;
+            .open(db_path)?;
 
         let file_len = file.metadata()?.len();
         let mut pages = HashMap::with_capacity(cache_capacity);
@@ -298,47 +296,138 @@ impl Pager {
             header
         };
 
+        let wal = Wal::open(&wal_path)?;
+
         Ok(Self {
-            backend: PagerBackend::File(file),
+            backend: PagerBackend::File { file, wal },
             header,
             pages,
             cache_capacity,
             access_clock: 1,
             stats: CacheStats::default(),
+            in_transaction: false,
+            last_recovery,
         })
     }
 
-    /// Devuelve una copia de la cabecera actual de la base de datos.
     pub fn header(&self) -> DbHeader {
         self.header
     }
 
-    /// Número total de páginas en la base de datos (incluyendo la página 0).
     pub fn page_count(&self) -> u32 {
         self.header.page_count
     }
 
-    /// Capacidad máxima de páginas simultáneas en la caché LRU.
     pub fn cache_capacity(&self) -> usize {
         self.cache_capacity
     }
 
-    /// Cantidad de páginas actualmente residentes en la caché en memoria.
     pub fn cached_page_count(&self) -> usize {
         self.pages.len()
     }
 
-    /// Cantidad de páginas con cambios pendientes por escribir a disco.
     pub fn dirty_page_count(&self) -> usize {
         self.pages.values().filter(|entry| entry.dirty).count()
     }
 
-    /// Estadísticas acumuladas del Buffer Pool LRU (`hits`, `misses`, `evictions`).
     pub fn stats(&self) -> CacheStats {
         self.stats
     }
 
-    /// Actualiza el puntero `first_data_page` en la cabecera y marca la página 0 como sucia.
+    pub fn in_transaction(&self) -> bool {
+        self.in_transaction
+    }
+
+    pub fn last_recovery(&self) -> RecoveryReport {
+        self.last_recovery
+    }
+
+    /// Inicia una transacción explícita (`BEGIN`).
+    pub fn begin_transaction(&mut self) -> Result<()> {
+        if self.in_transaction {
+            return Err(DbError::ExecutionError(
+                "ya hay una transacción activa".into(),
+            ));
+        }
+        // Asegurar que no haya páginas sucias previas sin confirmar.
+        self.flush_all()?;
+        self.in_transaction = true;
+        Ok(())
+    }
+
+    /// Confirma la transacción activa escribiendo atómicamente en el WAL y aplicando al `.db`.
+    pub fn commit_transaction(&mut self) -> Result<()> {
+        if !self.in_transaction {
+            return Err(DbError::ExecutionError(
+                "no hay ninguna transacción activa para confirmar (COMMIT)".into(),
+            ));
+        }
+        self.in_transaction = false;
+        self.flush_all()
+    }
+
+    /// Escribe la transacción activa en el WAL con `COMMIT` y `sync_data`, pero **omite**
+    /// escribir el `.db` y hacer checkpoint (simula un apagón justo después de `COMMIT`).
+    pub fn commit_to_wal_only_for_crash_test(&mut self) -> Result<()> {
+        if !self.in_transaction {
+            return Err(DbError::ExecutionError(
+                "no hay transacción activa para simular fallo tras WAL commit".into(),
+            ));
+        }
+        let mut dirty_ids: Vec<PageId> = self
+            .pages
+            .iter()
+            .filter_map(|(&id, entry)| entry.dirty.then_some(id))
+            .collect();
+        dirty_ids.sort_unstable();
+
+        if let PagerBackend::File { wal, .. } = &mut self.backend {
+            let wal_pages: Vec<(PageId, &[u8; PAGE_SIZE])> = dirty_ids
+                .iter()
+                .map(|&id| (id, self.pages[&id].page.data()))
+                .collect();
+            wal.log_committed_transaction(&wal_pages)?;
+        }
+        self.in_transaction = false;
+        Ok(())
+    }
+
+    /// Revierte la transacción activa descartando todas las páginas sucias en RAM
+    /// y restaurando la cabecera desde el estado confirmado del backend.
+    pub fn rollback_transaction(&mut self) -> Result<()> {
+        if !self.in_transaction {
+            return Err(DbError::ExecutionError(
+                "no hay ninguna transacción activa para revertir (ROLLBACK)".into(),
+            ));
+        }
+        self.in_transaction = false;
+        self.pages.clear();
+
+        let page0 = match &mut self.backend {
+            PagerBackend::File { file, .. } => read_raw_page(file, 0)?,
+            PagerBackend::Memory(store) => Page {
+                id: 0,
+                data: store[0].clone(),
+            },
+        };
+        let clean_header = DbHeader::read_from_page(page0.data())?;
+        if let PagerBackend::Memory(store) = &mut self.backend {
+            store.truncate(clean_header.page_count as usize);
+        }
+
+        self.header = clean_header;
+        let tick = self.next_tick();
+        self.pages.insert(
+            0,
+            CachedPage {
+                page: page0,
+                dirty: false,
+                last_used: tick,
+            },
+        );
+        Ok(())
+    }
+
     pub fn set_first_data_page(&mut self, page_id: PageId) -> Result<()> {
         if page_id != 0 && page_id >= self.header.page_count {
             return Err(DbError::CorruptData(format!(
@@ -349,7 +438,6 @@ impl Pager {
         self.sync_header_into_page0()
     }
 
-    /// Actualiza el puntero `catalog_page` en la cabecera y marca la página 0 como sucia.
     pub fn set_catalog_page(&mut self, page_id: PageId) -> Result<()> {
         if page_id != 0 && page_id >= self.header.page_count {
             return Err(DbError::CorruptData(format!(
@@ -360,7 +448,6 @@ impl Pager {
         self.sync_header_into_page0()
     }
 
-    /// Reserva una nueva página vacía al final del archivo y devuelve su [`PageId`].
     pub fn allocate_page(&mut self) -> Result<PageId> {
         let new_id = self.header.page_count;
         let next_count = self.header.page_count.checked_add(1).ok_or_else(|| {
@@ -370,7 +457,9 @@ impl Pager {
         self.evict_if_full(None)?;
 
         let new_page = Page::zeroed(new_id);
-        if let PagerBackend::Memory(store) = &mut self.backend {
+        if !self.in_transaction
+            && let PagerBackend::Memory(store) = &mut self.backend
+        {
             store.push(new_page.data.clone());
         }
 
@@ -388,7 +477,6 @@ impl Pager {
         Ok(new_id)
     }
 
-    /// Lee una página de forma inmutable, cargándola desde el backend si hay cache miss.
     pub fn read_page(&mut self, page_id: PageId) -> Result<&Page> {
         self.ensure_loaded(page_id)?;
         let tick = self.next_tick();
@@ -400,7 +488,6 @@ impl Pager {
         Ok(&entry.page)
     }
 
-    /// Obtiene acceso mutable a una página y la marca automáticamente como `dirty`.
     pub fn read_page_mut(&mut self, page_id: PageId) -> Result<&mut Page> {
         self.ensure_loaded(page_id)?;
         let tick = self.next_tick();
@@ -413,8 +500,13 @@ impl Pager {
         Ok(&mut entry.page)
     }
 
-    /// Escribe al backend todas las páginas marcadas como `dirty` y ejecuta `sync_data()`.
+    /// Escribe todas las páginas `dirty` mediante WAL + aplicación al `.db` + checkpoint.
+    /// Si hay una transacción explícita activa, difiere la escritura hasta `COMMIT`.
     pub fn flush_all(&mut self) -> Result<()> {
+        if self.in_transaction {
+            return Ok(());
+        }
+
         let mut dirty_ids: Vec<PageId> = self
             .pages
             .iter()
@@ -437,9 +529,15 @@ impl Pager {
                 }
                 Ok(())
             }
-            PagerBackend::File(file) => {
-                // Escribir primero páginas de datos en orden creciente y al final
-                // la página 0 (cabecera) para minimizar inconsistencias si hay un corte.
+            PagerBackend::File { file, wal } => {
+                // 1. Write-Ahead Log: registrar páginas + COMMIT y sincronizar `.wal` primero.
+                let wal_pages: Vec<(PageId, &[u8; PAGE_SIZE])> = dirty_ids
+                    .iter()
+                    .map(|&id| (id, self.pages[&id].page.data()))
+                    .collect();
+                wal.log_committed_transaction(&wal_pages)?;
+
+                // 2. Aplicar páginas al `.db` (datos primero, página 0 al final) y sincronizar.
                 for &id in dirty_ids.iter().filter(|&&id| id != 0) {
                     let entry = self.pages.get_mut(&id).expect("página dirty existe");
                     write_raw_page(file, id, entry.page.data())?;
@@ -450,8 +548,10 @@ impl Pager {
                     write_raw_page(file, 0, entry.page.data())?;
                     entry.dirty = false;
                 }
-
                 file.sync_data()?;
+
+                // 3. Checkpoint: truncar el `.wal` ahora que `.db` está completamente al día.
+                wal.checkpoint()?;
                 Ok(())
             }
         }
@@ -478,7 +578,7 @@ impl Pager {
         self.evict_if_full(Some(page_id))?;
 
         let page = match &mut self.backend {
-            PagerBackend::File(file) => read_raw_page(file, page_id)?,
+            PagerBackend::File { file, .. } => read_raw_page(file, page_id)?,
             PagerBackend::Memory(store) => {
                 let raw = store.get(page_id as usize).ok_or_else(|| {
                     DbError::CorruptData(format!("página en memoria inexistente: {page_id}"))
@@ -502,18 +602,19 @@ impl Pager {
         Ok(())
     }
 
-    /// Si la caché alcanzó `cache_capacity`, desaloja la página menos recientemente usada
-    /// (manteniendo fija la página 0 de cabecera). Si la víctima está `dirty`, la escribe
-    /// al backend antes de expulsarla de RAM (*write-back*).
+    /// Política LRU con garantía **NO-STEAL** durante transacciones activas.
     fn evict_if_full(&mut self, protected: Option<PageId>) -> Result<()> {
         if self.pages.len() < self.cache_capacity {
             return Ok(());
         }
 
+        let in_tx = self.in_transaction;
         let victim_id = self
             .pages
             .iter()
-            .filter(|&(&id, _)| id != 0 && Some(id) != protected)
+            .filter(|&(&id, entry)| {
+                id != 0 && Some(id) != protected && (!in_tx || !entry.dirty)
+            })
             .min_by_key(|&(_, entry)| entry.last_used)
             .map(|(&id, _)| id);
 
@@ -527,7 +628,7 @@ impl Pager {
         if victim.dirty {
             self.stats.dirty_evictions += 1;
             match &mut self.backend {
-                PagerBackend::File(file) => {
+                PagerBackend::File { file, .. } => {
                     write_raw_page(file, victim_id, victim.page.data())?;
                 }
                 PagerBackend::Memory(store) => {
@@ -547,7 +648,11 @@ impl Pager {
     }
 }
 
-fn write_memory_page(store: &mut Vec<Box<[u8; PAGE_SIZE]>>, page_id: PageId, data: &[u8; PAGE_SIZE]) {
+fn write_memory_page(
+    store: &mut Vec<Box<[u8; PAGE_SIZE]>>,
+    page_id: PageId,
+    data: &[u8; PAGE_SIZE],
+) {
     let idx = page_id as usize;
     if idx >= store.len() {
         store.resize_with(idx + 1, || Box::new([0u8; PAGE_SIZE]));
@@ -587,6 +692,11 @@ mod tests {
         ))
     }
 
+    fn cleanup(path: &Path) {
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(wal_path_for(path));
+    }
+
     #[test]
     fn in_memory_pager_allocates_and_tracks_dirty_pages() {
         let mut pager = Pager::in_memory();
@@ -603,9 +713,8 @@ mod tests {
     #[test]
     fn lru_buffer_pool_evicts_least_recently_used_and_preserves_dirty_writes() {
         let path = temp_db_path("lru_eviction");
-        let _ = fs::remove_file(&path);
+        cleanup(&path);
 
-        // Capacidad de solo 4 páginas (página 0 fija + 3 páginas de datos simultáneas)
         {
             let mut pager = Pager::open_with_capacity(&path, 4).unwrap();
             let mut ids = Vec::new();
@@ -622,7 +731,6 @@ mod tests {
             assert!(pager.stats().evictions >= 5);
             assert!(pager.stats().dirty_evictions >= 5);
 
-            // Releer todas las páginas (algunas desde disco por eviction) y verificar datos intactos
             for (idx, &id) in ids.iter().enumerate() {
                 let val = pager.read_page(id).unwrap().data()[0];
                 assert_eq!(val, ((idx as u8) + 1) * 10);
@@ -631,7 +739,6 @@ mod tests {
             pager.flush_all().unwrap();
         }
 
-        // Reabrir desde cero y confirmar persistencia de las 8 páginas
         {
             let mut pager = Pager::open_with_capacity(&path, 3).unwrap();
             assert_eq!(pager.page_count(), 9);
@@ -640,13 +747,13 @@ mod tests {
             }
         }
 
-        let _ = fs::remove_file(&path);
+        cleanup(&path);
     }
 
     #[test]
     fn creates_allocates_flushes_and_reopens_pages() {
         let path = temp_db_path("basic");
-        let _ = fs::remove_file(&path);
+        cleanup(&path);
 
         {
             let mut pager = Pager::open(&path).unwrap();
@@ -673,26 +780,28 @@ mod tests {
             assert_eq!(&page1.data()[0..5], b"HELLO");
         }
 
-        let _ = fs::remove_file(&path);
+        cleanup(&path);
     }
 
     #[test]
     fn rejects_invalid_magic_and_truncated_files() {
         let bad_magic = temp_db_path("bad_magic");
+        cleanup(&bad_magic);
         fs::write(&bad_magic, vec![0xAA; PAGE_SIZE]).unwrap();
         assert!(matches!(Pager::open(&bad_magic), Err(DbError::CorruptData(_))));
-        let _ = fs::remove_file(&bad_magic);
+        cleanup(&bad_magic);
 
         let truncated = temp_db_path("truncated");
+        cleanup(&truncated);
         fs::write(&truncated, vec![0u8; 100]).unwrap();
         assert!(matches!(Pager::open(&truncated), Err(DbError::CorruptData(_))));
-        let _ = fs::remove_file(&truncated);
+        cleanup(&truncated);
     }
 
     #[test]
     fn rejects_mismatched_page_count_header() {
         let path = temp_db_path("bad_count");
-        let _ = fs::remove_file(&path);
+        cleanup(&path);
 
         {
             let mut pager = Pager::open(&path).unwrap();
@@ -703,6 +812,6 @@ mod tests {
         file.set_len(PAGE_SIZE as u64).unwrap();
 
         assert!(matches!(Pager::open(&path), Err(DbError::CorruptData(_))));
-        let _ = fs::remove_file(&path);
+        cleanup(&path);
     }
 }

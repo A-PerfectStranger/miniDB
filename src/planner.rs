@@ -71,6 +71,9 @@ pub enum Plan {
         table_name: String,
     },
     ShowTables,
+    Begin,
+    Commit,
+    Rollback,
     Explain(Box<Plan>),
 }
 
@@ -136,6 +139,9 @@ impl Plan {
             } => format!("CreateIndex({name} ON {table_name})"),
             Plan::DropTable { table_name } => format!("DropTable({table_name})"),
             Plan::ShowTables => "ShowTables".into(),
+            Plan::Begin => "BeginTransaction".into(),
+            Plan::Commit => "CommitTransaction".into(),
+            Plan::Rollback => "RollbackTransaction".into(),
             Plan::Explain(inner) => inner.describe(),
         }
     }
@@ -175,6 +181,9 @@ impl Planner {
                 })
             }
             Statement::ShowTables => Ok(Plan::ShowTables),
+            Statement::Begin => Ok(Plan::Begin),
+            Statement::Commit => Ok(Plan::Commit),
+            Statement::Rollback => Ok(Plan::Rollback),
             Statement::Explain(inner) => {
                 let inner_plan = Self::plan(*inner, catalog)?;
                 Ok(Plan::Explain(Box::new(inner_plan)))
