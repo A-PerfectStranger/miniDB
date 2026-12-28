@@ -1,16 +1,17 @@
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::command::Command;
 use crate::error::{DbError, Result};
 use crate::parser::{BinaryOp, Parser};
-use crate::planner::{BoundExpr, BoundOrderBy, Plan, Planner};
+use crate::planner::{BoundAggItem, BoundAggOp, BoundExpr, BoundOrderBy, Plan, Planner, ScanPlan};
 use crate::storage::{Database, Row, Value};
 
 /// Resultado estructurado que produce el motor al ejecutar un comando o consulta SQL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionResult {
-    /// Operación completada con éxito (`SET`, `CREATE TABLE`, `CREATE INDEX`, `INSERT`, `DROP TABLE`).
+    /// Operación completada con éxito (`SET`, `CREATE TABLE`, `CREATE INDEX`, `INSERT`, `DROP TABLE`, `BEGIN`/`COMMIT`/`ROLLBACK`).
     Ok,
     /// Resultado de una lectura KV (`GET`): `Some(valor)` o `None` si no existe.
     Value(Option<String>),
@@ -21,8 +22,10 @@ pub enum ExecutionResult {
         columns: Vec<String>,
         rows: Vec<Vec<Value>>,
     },
-    /// Número de filas afectadas por una sentencia SQL `DELETE FROM`.
+    /// Número de filas eliminadas por una sentencia SQL `DELETE FROM`.
     RowsAffected(usize),
+    /// Número de filas modificadas por una sentencia SQL `UPDATE`.
+    RowsUpdated(usize),
     /// Listado de tablas existentes (`SHOW TABLES`).
     TableList(Vec<String>),
     /// Descripción textual del plan elegido por el planificador (`EXPLAIN`).
@@ -33,7 +36,7 @@ pub enum ExecutionResult {
     NoOp,
 }
 
-/// Motor de ejecución unificado de `miniDB` (KV + SQL + Índices B+ Tree).
+/// Motor de ejecución unificado de `miniDB` (KV + SQL + B+ Tree + HashJoin + WAL).
 #[derive(Debug, Default)]
 pub struct Executor {
     db: Database,
@@ -113,11 +116,9 @@ impl Executor {
                 if let Some(pk_idx) = primary_key_col {
                     let pk_val = &row.values[pk_idx];
                     let duplicate = match (pk_val, primary_key_index_root) {
-                        // Verificación O(log N) usando el B+ Tree automático de la PK.
                         (Value::Int(k), Some(root_page)) => {
                             self.db.index_contains_key(root_page, *k)?
                         }
-                        // Fallback para PK de tipo TEXT/BOOL.
                         _ => {
                             let existing = self.db.scan_table(&table_name)?;
                             existing.iter().any(|(_, r)| &r.values[pk_idx] == pk_val)
@@ -132,33 +133,93 @@ impl Executor {
                 self.db.insert_row(&table_name, &row)?;
                 Ok(ExecutionResult::Ok)
             }
-            Plan::SeqScan {
+            Plan::Update {
                 table_name,
-                projection,
+                assignments,
                 filter,
-                order_by,
-                limit,
+                primary_key_col,
             } => {
-                let candidates = self.db.scan_table(&table_name)?;
-                finish_select(candidates, projection, filter.as_ref(), order_by, limit)
+                let scanned = self.db.scan_table(&table_name)?;
+                let mut updates = Vec::new();
+                let mut surviving_pks: HashSet<Value> = HashSet::new();
+
+                for (rid, row) in scanned {
+                    let matches = match &filter {
+                        Some(expr) => eval_predicate(expr, &row)?,
+                        None => true,
+                    };
+                    if matches {
+                        let mut new_row = row.clone();
+                        for (col_idx, new_val) in &assignments {
+                            new_row.values[*col_idx] = new_val.clone();
+                        }
+                        updates.push((rid, row, new_row));
+                    } else if let Some(pk_idx) = primary_key_col {
+                        surviving_pks.insert(row.values[pk_idx].clone());
+                    }
+                }
+
+                // Verificar unicidad de PRIMARY KEY antes de aplicar cambios.
+                if let Some(pk_idx) = primary_key_col {
+                    for (_, _, new_row) in &updates {
+                        let pk_val = &new_row.values[pk_idx];
+                        if !surviving_pks.insert(pk_val.clone()) {
+                            return Err(DbError::ExecutionError(format!(
+                                "violación de PRIMARY KEY en UPDATE sobre '{table_name}': el valor {pk_val} estaría duplicado"
+                            )));
+                        }
+                    }
+                }
+
+                let count = updates.len();
+                for (rid, old_row, new_row) in updates {
+                    self.db.update_row(&table_name, rid, &old_row, &new_row)?;
+                }
+                Ok(ExecutionResult::RowsUpdated(count))
             }
-            Plan::IndexScan {
-                root_page,
-                range,
+            Plan::Select {
+                input,
                 projection,
-                residual_filter,
                 order_by,
                 limit,
-                ..
             } => {
-                let candidates = self.db.index_scan(root_page, range)?;
-                finish_select(
-                    candidates,
-                    projection,
-                    residual_filter.as_ref(),
-                    order_by,
-                    limit,
-                )
+                let mut rows = self.execute_scan(input)?;
+                if let Some(ord) = order_by {
+                    rows.sort_by(|a, b| {
+                        compare_for_sort(
+                            &a.values[ord.column_index],
+                            &b.values[ord.column_index],
+                            ord.ascending,
+                        )
+                    });
+                }
+                if let Some(max_rows) = limit {
+                    rows.truncate(max_rows);
+                }
+                let columns: Vec<String> = projection.iter().map(|(_, name)| name.clone()).collect();
+                let out_rows: Vec<Vec<Value>> = rows
+                    .into_iter()
+                    .map(|row| {
+                        projection
+                            .iter()
+                            .map(|(idx, _)| row.values[*idx].clone())
+                            .collect()
+                    })
+                    .collect();
+                Ok(ExecutionResult::QueryResult {
+                    columns,
+                    rows: out_rows,
+                })
+            }
+            Plan::Aggregate {
+                input,
+                group_by,
+                items,
+                order_by,
+                limit,
+            } => {
+                let rows = self.execute_scan(input)?;
+                execute_aggregate(rows, group_by, items, order_by, limit)
             }
             Plan::Delete { table_name, filter } => {
                 let scanned = self.db.scan_table(&table_name)?;
@@ -196,68 +257,223 @@ impl Executor {
         }
     }
 
-    /// Expone acceso de solo lectura a la base de datos subyacente (útil para pruebas/benchmarks).
+    fn execute_scan(&mut self, scan: ScanPlan) -> Result<Vec<Row>> {
+        match scan {
+            ScanPlan::SeqScan { table_name, filter } => {
+                let candidates = self.db.scan_table(&table_name)?;
+                filter_rows(candidates.into_iter().map(|(_, r)| r), filter.as_ref())
+            }
+            ScanPlan::IndexScan {
+                root_page,
+                range,
+                residual_filter,
+                ..
+            } => {
+                let candidates = self.db.index_scan(root_page, range)?;
+                filter_rows(
+                    candidates.into_iter().map(|(_, r)| r),
+                    residual_filter.as_ref(),
+                )
+            }
+            ScanPlan::HashJoin {
+                left_table,
+                right_table,
+                left_key_col,
+                right_key_col,
+                filter,
+                ..
+            } => {
+                let left_rows = self.db.scan_table(&left_table)?;
+                let right_rows = self.db.scan_table(&right_table)?;
+
+                // Fase Build: construimos tabla hash sobre la tabla derecha en O(M).
+                let mut hash_table: HashMap<Value, Vec<Row>> = HashMap::new();
+                for (_, r_row) in right_rows {
+                    let key = r_row.values[right_key_col].clone();
+                    // En SQL estándar, NULL nunca empata con NULL en un JOIN.
+                    if matches!(key, Value::Null) {
+                        continue;
+                    }
+                    hash_table.entry(key).or_default().push(r_row);
+                }
+
+                // Fase Probe: recorremos la tabla izquierda en O(N).
+                let mut joined = Vec::new();
+                for (_, l_row) in left_rows {
+                    let key = &l_row.values[left_key_col];
+                    if matches!(key, Value::Null) {
+                        continue;
+                    }
+                    if let Some(matches) = hash_table.get(key) {
+                        for r_row in matches {
+                            let mut combined =
+                                Vec::with_capacity(l_row.values.len() + r_row.values.len());
+                            combined.extend(l_row.values.iter().cloned());
+                            combined.extend(r_row.values.iter().cloned());
+                            joined.push(Row::new(combined));
+                        }
+                    }
+                }
+
+                filter_rows(joined.into_iter(), filter.as_ref())
+            }
+        }
+    }
+
+    /// Expone acceso de solo lectura a la base de datos subyacente.
     pub fn database(&self) -> &Database {
         &self.db
     }
 
-    /// Expone acceso mutable a la base de datos subyacente (útil para pruebas de crash recovery).
+    /// Expone acceso mutable a la base de datos subyacente (útil para Modo Rayos X, CSV y pruebas).
     pub fn database_mut(&mut self) -> &mut Database {
         &mut self.db
     }
 }
 
-/// Filtra, ordena (`ORDER BY`), trunca (`LIMIT`) y proyecta las filas candidatas.
-///
-/// Ordenamos las filas completas *antes* de proyectar para que `SELECT name FROM users ORDER BY age DESC`
-/// funcione correctamente incluso cuando la columna de ordenamiento no está en `SELECT`.
-fn finish_select(
-    candidates: Vec<(crate::storage::RecordId, Row)>,
-    projection: Vec<(usize, String)>,
-    filter: Option<&BoundExpr>,
-    order_by: Option<BoundOrderBy>,
-    limit: Option<usize>,
-) -> Result<ExecutionResult> {
-    let mut matched_rows = Vec::new();
-    for (_, row) in candidates {
+fn filter_rows(rows: impl Iterator<Item = Row>, filter: Option<&BoundExpr>) -> Result<Vec<Row>> {
+    let mut out = Vec::new();
+    for row in rows {
         let passes = match filter {
             Some(expr) => eval_predicate(expr, &row)?,
             None => true,
         };
         if passes {
-            matched_rows.push(row);
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
+fn execute_aggregate(
+    rows: Vec<Row>,
+    group_by: Option<(usize, String)>,
+    items: Vec<BoundAggItem>,
+    order_by: Option<BoundOrderBy>,
+    limit: Option<usize>,
+) -> Result<ExecutionResult> {
+    let columns: Vec<String> = items
+        .iter()
+        .map(|item| match item {
+            BoundAggItem::GroupKey { header, .. } | BoundAggItem::Aggregate { header, .. } => {
+                header.clone()
+            }
+        })
+        .collect();
+
+    // Agrupar filas preservando el orden de aparición determinístico.
+    let mut groups: Vec<(Value, Vec<Row>)> = Vec::new();
+    match group_by {
+        None => {
+            // Sin GROUP BY siempre se produce exactamente 1 fila resumen (ej. COUNT(*) = 0 si vacía).
+            groups.push((Value::Null, rows));
+        }
+        Some((gb_idx, _)) => {
+            let mut key_to_group: HashMap<Value, usize> = HashMap::new();
+            for row in rows {
+                let key = row.values[gb_idx].clone();
+                if let Some(&g_idx) = key_to_group.get(&key) {
+                    groups[g_idx].1.push(row);
+                } else {
+                    let g_idx = groups.len();
+                    key_to_group.insert(key.clone(), g_idx);
+                    groups.push((key, vec![row]));
+                }
+            }
         }
     }
 
+    let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
+    for (group_key, group_rows) in groups {
+        let mut projected = Vec::with_capacity(items.len());
+        for item in &items {
+            let val = match item {
+                BoundAggItem::GroupKey { .. } => group_key.clone(),
+                BoundAggItem::Aggregate { op, .. } => compute_agg(op, &group_rows),
+            };
+            projected.push(val);
+        }
+        out_rows.push(projected);
+    }
+
     if let Some(ord) = order_by {
-        matched_rows.sort_by(|a, b| {
-            compare_for_sort(
-                &a.values[ord.column_index],
-                &b.values[ord.column_index],
-                ord.ascending,
-            )
+        out_rows.sort_by(|a, b| {
+            compare_for_sort(&a[ord.column_index], &b[ord.column_index], ord.ascending)
         });
     }
-
     if let Some(max_rows) = limit {
-        matched_rows.truncate(max_rows);
+        out_rows.truncate(max_rows);
     }
-
-    let columns: Vec<String> = projection.iter().map(|(_, name)| name.clone()).collect();
-    let out_rows: Vec<Vec<Value>> = matched_rows
-        .into_iter()
-        .map(|row| {
-            projection
-                .iter()
-                .map(|(idx, _)| row.values[*idx].clone())
-                .collect()
-        })
-        .collect();
 
     Ok(ExecutionResult::QueryResult {
         columns,
         rows: out_rows,
     })
+}
+
+fn compute_agg(op: &BoundAggOp, rows: &[Row]) -> Value {
+    match *op {
+        BoundAggOp::CountStar => Value::Int(rows.len() as i64),
+        BoundAggOp::Count(col) => {
+            let n = rows
+                .iter()
+                .filter(|r| !matches!(r.values[col], Value::Null))
+                .count();
+            Value::Int(n as i64)
+        }
+        BoundAggOp::Sum(col) => {
+            let mut sum: i64 = 0;
+            let mut any = false;
+            for r in rows {
+                if let Value::Int(v) = r.values[col] {
+                    sum = sum.saturating_add(v);
+                    any = true;
+                }
+            }
+            if any { Value::Int(sum) } else { Value::Null }
+        }
+        BoundAggOp::Avg(col) => {
+            let mut sum: i128 = 0;
+            let mut count: u64 = 0;
+            for r in rows {
+                if let Value::Int(v) = r.values[col] {
+                    sum += i128::from(v);
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                Value::Float(sum as f64 / count as f64)
+            } else {
+                Value::Null
+            }
+        }
+        BoundAggOp::Min(col) => {
+            let mut best: Option<&Value> = None;
+            for r in rows {
+                let v = &r.values[col];
+                if matches!(v, Value::Null) {
+                    continue;
+                }
+                if best.is_none_or(|cur| compare_for_sort(v, cur, true) == Ordering::Less) {
+                    best = Some(v);
+                }
+            }
+            best.cloned().unwrap_or(Value::Null)
+        }
+        BoundAggOp::Max(col) => {
+            let mut best: Option<&Value> = None;
+            for r in rows {
+                let v = &r.values[col];
+                if matches!(v, Value::Null) {
+                    continue;
+                }
+                if best.is_none_or(|cur| compare_for_sort(v, cur, true) == Ordering::Greater) {
+                    best = Some(v);
+                }
+            }
+            best.cloned().unwrap_or(Value::Null)
+        }
+    }
 }
 
 /// Compara dos valores para `ORDER BY` ubicando `NULL` consistentemente al final (`NULLS LAST`).
@@ -271,6 +487,13 @@ fn compare_for_sort(a: &Value, b: &Value, ascending: bool) -> Ordering {
                 x.cmp(y)
             } else {
                 y.cmp(x)
+            }
+        }
+        (Value::Float(x), Value::Float(y)) => {
+            if ascending {
+                x.total_cmp(y)
+            } else {
+                y.total_cmp(x)
             }
         }
         (Value::Text(x), Value::Text(y)) => {
@@ -345,6 +568,7 @@ fn compare_values(left: &Value, op: BinaryOp, right: &Value) -> Result<Value> {
 
     let ordering = match (left, right) {
         (Value::Int(a), Value::Int(b)) => a.cmp(b),
+        (Value::Float(a), Value::Float(b)) => a.total_cmp(b),
         (Value::Text(a), Value::Text(b)) => a.cmp(b),
         (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
         _ => {

@@ -398,6 +398,179 @@ impl BPlusTree {
             }
         }
     }
+
+    /// Recolecta todas las páginas (`PageId`) que pertenecen a este B+ Tree (nodos internos y hojas).
+    pub fn collect_pages(pager: &mut Pager, root_page: PageId) -> Result<Vec<PageId>> {
+        let mut out = Vec::new();
+        let mut visited = HashSet::new();
+        collect_pages_dfs(pager, root_page, &mut visited, &mut out)?;
+        Ok(out)
+    }
+
+    /// Dibuja una representación ASCII en vivo del B+ Tree almacenado en disco (Modo Rayos X).
+    pub fn render_ascii(pager: &mut Pager, root_page: PageId) -> Result<String> {
+        let height = Self::height(pager, root_page)?;
+        let pages = Self::collect_pages(pager, root_page)?;
+        let mut total_entries = 0usize;
+        let mut lines = Vec::new();
+        render_node_ascii(
+            pager,
+            root_page,
+            "",
+            true,
+            true,
+            &mut total_entries,
+            &mut lines,
+        )?;
+
+        let mut header = format!(
+            "B+ Tree (root=P{root_page}, altura={height}, páginas={}, entradas={total_entries})\n",
+            pages.len()
+        );
+        for line in lines {
+            header.push_str(&line);
+            header.push('\n');
+        }
+        Ok(header.trim_end().to_string())
+    }
+
+    /// Devuelve un resumen corto de una página B+ Tree para el comando `.pages`.
+    pub fn describe_page(buf: &[u8; PAGE_SIZE]) -> Result<String> {
+        match buf[0] {
+            PAGE_TYPE_BTREE_LEAF => {
+                let leaf = LeafNode::read(buf)?;
+                let range_str = match (leaf.entries.first(), leaf.entries.last()) {
+                    (Some(first), Some(last)) => format!("keys=[{}..{}]", first.key, last.key),
+                    _ => "vacía".into(),
+                };
+                Ok(format!(
+                    "B+Leaf  | {:>3}/{DEFAULT_MAX_LEAF_KEYS} entradas | {range_str} | next=P{}",
+                    leaf.entries.len(),
+                    leaf.next_leaf
+                ))
+            }
+            PAGE_TYPE_BTREE_INTERNAL => {
+                let node = InternalNode::read(buf)?;
+                Ok(format!(
+                    "B+Inner | {:>3}/{DEFAULT_MAX_INTERNAL_KEYS} seps | {} hijos",
+                    node.keys.len(),
+                    node.children.len()
+                ))
+            }
+            other => Err(DbError::CorruptData(format!(
+                "no es una página B+ Tree: tipo {other}"
+            ))),
+        }
+    }
+}
+
+fn collect_pages_dfs(
+    pager: &mut Pager,
+    page_id: PageId,
+    visited: &mut HashSet<PageId>,
+    out: &mut Vec<PageId>,
+) -> Result<()> {
+    if !visited.insert(page_id) {
+        return Ok(());
+    }
+    out.push(page_id);
+    let page_type = pager.read_page(page_id)?.data()[0];
+    if page_type == PAGE_TYPE_BTREE_INTERNAL {
+        let node = InternalNode::read(pager.read_page(page_id)?.data())?;
+        for child in node.children {
+            collect_pages_dfs(pager, child, visited, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn format_key_preview(keys: &[i64]) -> String {
+    if keys.is_empty() {
+        return "[]".into();
+    }
+    if keys.len() <= 6 {
+        let joined: Vec<String> = keys.iter().map(ToString::to_string).collect();
+        format!("[{}]", joined.join(", "))
+    } else {
+        format!(
+            "[{}, {}, {}, ..., {}, {}] ({} claves)",
+            keys[0],
+            keys[1],
+            keys[2],
+            keys[keys.len() - 2],
+            keys[keys.len() - 1],
+            keys.len()
+        )
+    }
+}
+
+fn render_node_ascii(
+    pager: &mut Pager,
+    page_id: PageId,
+    prefix: &str,
+    is_last: bool,
+    is_root: bool,
+    total_entries: &mut usize,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let branch = if is_root {
+        ""
+    } else if is_last {
+        "└── "
+    } else {
+        "├── "
+    };
+
+    let page_type = pager.read_page(page_id)?.data()[0];
+    match page_type {
+        PAGE_TYPE_BTREE_LEAF => {
+            let leaf = LeafNode::read(pager.read_page(page_id)?.data())?;
+            *total_entries += leaf.entries.len();
+            let keys: Vec<i64> = leaf.entries.iter().map(|e| e.key).collect();
+            let next_str = if leaf.next_leaf == 0 {
+                "∅".into()
+            } else {
+                format!("P{}", leaf.next_leaf)
+            };
+            out.push(format!(
+                "{prefix}{branch}[P{page_id} Hoja] {} -> next:{next_str}",
+                format_key_preview(&keys)
+            ));
+        }
+        PAGE_TYPE_BTREE_INTERNAL => {
+            let node = InternalNode::read(pager.read_page(page_id)?.data())?;
+            let seps: Vec<i64> = node.keys.iter().map(|e| e.key).collect();
+            out.push(format!(
+                "{prefix}{branch}[P{page_id} Interno] seps={}",
+                format_key_preview(&seps)
+            ));
+            let child_prefix = if is_root {
+                String::new()
+            } else if is_last {
+                format!("{prefix}    ")
+            } else {
+                format!("{prefix}│   ")
+            };
+            let last_idx = node.children.len().saturating_sub(1);
+            for (idx, child) in node.children.into_iter().enumerate() {
+                render_node_ascii(
+                    pager,
+                    child,
+                    &child_prefix,
+                    idx == last_idx,
+                    false,
+                    total_entries,
+                    out,
+                )?;
+            }
+        }
+        other => {
+            return Err(DbError::CorruptData(format!(
+                "tipo de página inválido {other} renderizando B+ Tree"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn find_leaf_page(

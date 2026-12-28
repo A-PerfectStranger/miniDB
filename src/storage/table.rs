@@ -527,6 +527,89 @@ impl TableStore {
         }
         Ok(deleted)
     }
+
+    /// Actualiza una fila existente por su [`RecordId`] manteniendo sincronizados todos
+    /// los índices B+ Tree de la tabla (incluso si la fila crece y cambia de página).
+    pub fn update_row(
+        &mut self,
+        pager: &mut Pager,
+        table_name: &str,
+        old_rid: RecordId,
+        old_row: &Row,
+        new_row: &Row,
+    ) -> Result<RecordId> {
+        let encoded = new_row.encode();
+        if encoded.len() > MAX_RECORD_SIZE {
+            return Err(DbError::RecordTooLarge {
+                size: encoded.len(),
+                max: MAX_RECORD_SIZE,
+            });
+        }
+
+        let key = table_name.to_ascii_lowercase();
+        let entry = self.tables.get_mut(&key).ok_or_else(|| {
+            DbError::ExecutionError(format!("la tabla '{table_name}' no existe"))
+        })?;
+
+        let updated_in_place = {
+            let page = pager.read_page_mut(old_rid.page_id)?;
+            SlottedPage::update(page.data_mut(), old_rid.slot_id, &encoded)?
+        };
+
+        let mut schema_changed = false;
+        let new_rid = if updated_in_place {
+            old_rid
+        } else {
+            let rid =
+                insert_into_page_chain(pager, &mut entry.page_chain, &encoded, |_, first_id| {
+                    entry.schema.first_page = first_id;
+                    schema_changed = true;
+                    Ok(())
+                })?;
+            let old_page = pager.read_page_mut(old_rid.page_id)?;
+            SlottedPage::delete(old_page.data_mut(), old_rid.slot_id);
+            rid
+        };
+
+        // Actualizar índices B+ Tree donde cambió el valor indexado o cambió el RecordId.
+        for idx in &mut entry.schema.indexes {
+            let old_val = &old_row.values[idx.column_index];
+            let new_val = &new_row.values[idx.column_index];
+            if old_val == new_val && old_rid == new_rid {
+                continue;
+            }
+            if let Value::Int(v) = old_val {
+                let _ = BPlusTree::delete(pager, idx.root_page, *v, old_rid)?;
+            }
+            if let Value::Int(v) = new_val {
+                let new_root = BPlusTree::insert(pager, idx.root_page, *v, new_rid)?;
+                if new_root != idx.root_page {
+                    idx.root_page = new_root;
+                    schema_changed = true;
+                }
+            }
+        }
+
+        if schema_changed {
+            persist_table_schema(pager, &mut self.catalog_pages, entry)?;
+        }
+
+        pager.flush_all()?;
+        Ok(new_rid)
+    }
+
+    /// Páginas ocupadas actualmente por el catálogo de tablas (para Modo Rayos X).
+    pub fn catalog_pages(&self) -> &[PageId] {
+        &self.catalog_pages
+    }
+
+    /// Mapa `(nombre_tabla, cadena_de_páginas, esquema)` para diagnóstico `.pages`.
+    pub fn table_page_ownership(&self) -> Vec<(&TableSchema, &[PageId])> {
+        self.tables
+            .values()
+            .map(|e| (&e.schema, e.page_chain.as_slice()))
+            .collect()
+    }
 }
 
 fn persist_table_schema(

@@ -1,9 +1,11 @@
 //! `miniDB`: motor de base de datos relacional construido desde cero en Rust.
 
 pub mod command;
+pub mod csv;
 pub mod error;
 pub mod executor;
 pub mod index;
+pub mod inspect;
 pub mod lexer;
 pub mod parser;
 pub mod planner;

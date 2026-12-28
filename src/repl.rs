@@ -2,14 +2,40 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use crate::command::parse_command;
-use crate::error::Result;
+use crate::csv::{export_table_to_csv, import_csv_into_table};
+use crate::error::{DbError, Result};
 use crate::executor::{ExecutionResult, Executor};
+use crate::inspect::{render_btree, render_pages, render_stats};
 
 /// Prompt principal de la consola miniDB.
 pub const PROMPT: &str = "minidb > ";
 
 /// Prompt de continuación para consultas SQL multilínea hasta encontrar `;`.
 pub const CONTINUATION_PROMPT: &str = "   ...> ";
+
+const HELP_TEXT: &str = "\
+=== miniDB — Guía Rápida ===
+SQL:
+  CREATE TABLE <t> (<col> INT|TEXT|BOOL [PRIMARY KEY], ...);
+  CREATE INDEX <idx> ON <t> (<col_int>);
+  INSERT INTO <t> [(cols...)] VALUES (...);
+  UPDATE <t> SET col = val [, ...] [WHERE ...];
+  DELETE FROM <t> [WHERE ...];
+  SELECT <cols | * | COUNT/SUM/AVG/MIN/MAX> FROM <t> [INNER JOIN <t2> ON ...] [WHERE ...] [GROUP BY ...] [ORDER BY ... ASC|DESC] [LIMIT N];
+  EXPLAIN <consulta>;
+  BEGIN [TRANSACTION]; | COMMIT; | ROLLBACK;
+  SHOW TABLES; | DROP TABLE <t>;
+
+Modo Rayos X y utilidades (dot-commands):
+  .pages                    Mapa visual de todas las páginas de 4 KiB
+  .btree <tabla> <col>      Dibuja el B+ Tree real en ASCII
+  .stats                    Estadísticas de almacenamiento y Buffer Pool LRU
+  .import <csv> <tabla>     Importa un archivo CSV de forma atómica
+  .export <tabla> <csv>     Exporta una tabla a formato CSV (RFC 4180)
+  .help                     Muestra esta ayuda
+
+Comandos KV (Fases 1–2):
+  SET <clave> <valor> | GET <clave> | DELETE <clave> | EXIT";
 
 /// Consola interactiva (Read-Eval-Print Loop) de miniDB.
 #[derive(Debug, Default)]
@@ -40,9 +66,6 @@ impl Repl {
     }
 
     /// Ejecuta el bucle lectura-evaluación-impresión sobre cualquier par `BufRead` / `Write`.
-    ///
-    /// Soporta tanto comandos KV de una línea (`SET`, `GET`, `DELETE <clave>`, `EXIT`)
-    /// como sentencias SQL de una o múltiples líneas terminadas en `;`.
     pub fn run<R: BufRead, W: Write>(&mut self, mut reader: R, mut writer: W) -> Result<()> {
         let mut line = String::new();
         let mut sql_buffer = String::new();
@@ -54,14 +77,11 @@ impl Repl {
                 CONTINUATION_PROMPT
             };
             write!(writer, "{prompt}")?;
-            // `stdout` usa buffer por línea; sin `flush()`, el prompt no
-            // aparecería antes de esperar la entrada del usuario.
             writer.flush()?;
 
             line.clear();
             let bytes_read = reader.read_line(&mut line)?;
             if bytes_read == 0 {
-                // Si quedó una consulta SQL incompleta antes de EOF, la intentamos ejecutar.
                 if !sql_buffer.trim().is_empty() {
                     let pending = std::mem::take(&mut sql_buffer);
                     let res = self.executor.execute_sql(&pending);
@@ -77,9 +97,17 @@ impl Repl {
                     continue;
                 }
 
-                // Permitir `EXIT` o `EXIT;`
                 if trimmed.eq_ignore_ascii_case("EXIT") || trimmed.eq_ignore_ascii_case("EXIT;") {
                     break;
+                }
+
+                // Comandos de diagnóstico "Rayos X" y CSV (`.pages`, `.btree`, `.stats`, `.import`, `.export`, `.help`)
+                if trimmed.starts_with('.') {
+                    match self.handle_dot_command(trimmed) {
+                        Ok(output) => writeln!(writer, "{output}")?,
+                        Err(err) => writeln!(writer, "Error: {err}")?,
+                    }
+                    continue;
                 }
 
                 if looks_like_sql(trimmed) {
@@ -92,7 +120,6 @@ impl Repl {
                     continue;
                 }
 
-                // Modo comandos KV de las Fases 1 y 2 (`SET`, `GET`, `DELETE <clave>`).
                 let command = match parse_command(&line) {
                     Ok(cmd) => cmd,
                     Err(err) => {
@@ -118,6 +145,62 @@ impl Repl {
         Ok(())
     }
 
+    fn handle_dot_command(&mut self, trimmed: &str) -> Result<String> {
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        match parts[0].to_ascii_lowercase().as_str() {
+            ".help" => Ok(HELP_TEXT.to_string()),
+            ".stats" => {
+                if parts.len() != 1 {
+                    return Err(DbError::SyntaxError("uso: .stats".into()));
+                }
+                Ok(render_stats(self.executor.database()))
+            }
+            ".pages" => {
+                if parts.len() != 1 {
+                    return Err(DbError::SyntaxError("uso: .pages".into()));
+                }
+                render_pages(self.executor.database_mut())
+            }
+            ".btree" => {
+                if parts.len() != 3 {
+                    return Err(DbError::SyntaxError(
+                        "uso: .btree <tabla> <columna>".into(),
+                    ));
+                }
+                render_btree(self.executor.database_mut(), parts[1], parts[2])
+            }
+            ".import" => {
+                if parts.len() != 3 {
+                    return Err(DbError::SyntaxError(
+                        "uso: .import <archivo.csv> <tabla>".into(),
+                    ));
+                }
+                let count = import_csv_into_table(self.executor.database_mut(), parts[1], parts[2])?;
+                let label = if count == 1 {
+                    "fila importada"
+                } else {
+                    "filas importadas"
+                };
+                Ok(format!("OK ({count} {label} en '{}')", parts[2]))
+            }
+            ".export" => {
+                if parts.len() != 3 {
+                    return Err(DbError::SyntaxError(
+                        "uso: .export <tabla> <archivo.csv>".into(),
+                    ));
+                }
+                let count = export_table_to_csv(self.executor.database_mut(), parts[1], parts[2])?;
+                let label = if count == 1 {
+                    "fila exportada"
+                } else {
+                    "filas exportadas"
+                };
+                Ok(format!("OK ({count} {label} a '{}')", parts[2]))
+            }
+            other => Err(DbError::UnknownCommand(other.to_string())),
+        }
+    }
+
     fn write_result<W: Write>(&self, writer: &mut W, res: Result<ExecutionResult>) -> Result<()> {
         match res {
             Ok(ExecutionResult::Ok) => writeln!(writer, "OK")?,
@@ -125,7 +208,19 @@ impl Repl {
             Ok(ExecutionResult::Value(None)) => writeln!(writer, "(nil)")?,
             Ok(ExecutionResult::Deleted(_)) => writeln!(writer, "OK")?,
             Ok(ExecutionResult::RowsAffected(n)) => {
-                let label = if n == 1 { "fila eliminada" } else { "filas eliminadas" };
+                let label = if n == 1 {
+                    "fila eliminada"
+                } else {
+                    "filas eliminadas"
+                };
+                writeln!(writer, "OK ({n} {label})")?;
+            }
+            Ok(ExecutionResult::RowsUpdated(n)) => {
+                let label = if n == 1 {
+                    "fila actualizada"
+                } else {
+                    "filas actualizadas"
+                };
                 writeln!(writer, "OK ({n} {label})")?;
             }
             Ok(ExecutionResult::TableList(tables)) => {
@@ -167,8 +262,8 @@ fn looks_like_sql(trimmed: &str) -> bool {
     };
     let first_upper = first.trim_end_matches(';').to_ascii_uppercase();
     match first_upper.as_str() {
-        "CREATE" | "INSERT" | "SELECT" | "DROP" | "SHOW" | "EXPLAIN" | "BEGIN" | "COMMIT"
-        | "ROLLBACK" => true,
+        "CREATE" | "INSERT" | "UPDATE" | "SELECT" | "DROP" | "SHOW" | "EXPLAIN" | "BEGIN"
+        | "COMMIT" | "ROLLBACK" => true,
         // `DELETE FROM tabla ...` es SQL; `DELETE clave` es KV.
         "DELETE" => parts
             .next()
@@ -198,7 +293,6 @@ fn ends_with_semicolon_outside_quotes(input: &str) -> bool {
             continue;
         }
 
-        // Saltar comentarios SQL `-- ... \n`
         if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {

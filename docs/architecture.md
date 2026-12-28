@@ -31,8 +31,10 @@ miniDB/
 │   ├── command.rs              # Parser de comandos KV (`SET`, `GET`, `DELETE`, `EXIT`)
 │   ├── lexer.rs                # Analizador léxico SQL
 │   ├── parser.rs               # Parser de descenso recursivo y AST SQL
-│   ├── planner.rs              # Planificador lógico/físico (`SeqScan` vs `IndexScan`, `EXPLAIN`)
-│   ├── executor.rs             # Motor de ejecución (filtros, ordenamiento, límites, transacciones)
+│   ├── planner.rs              # Planificador lógico/físico (`SeqScan`, `IndexScan`, `HashJoin`, `Aggregate`, `EXPLAIN`)
+│   ├── executor.rs             # Motor de ejecución (filtros, ordenamiento, JOIN, agregaciones, transacciones)
+│   ├── inspect.rs              # Modo Rayos X (`.pages`, `.btree`, `.stats`)
+│   ├── csv.rs                  # Importador/exportador CSV (RFC 4180) atómico
 │   ├── storage/
 │   │   ├── mod.rs              # Fachada unificada `Database` + `MemoryStore`
 │   │   ├── pager.rs            # Páginas de 4 KiB + Buffer Pool LRU + NO-STEAL
@@ -53,7 +55,8 @@ miniDB/
 │   ├── phase2_persistence.rs
 │   ├── phase3_sql.rs
 │   ├── phase4a_index_cache_sort.rs
-│   └── phase4b_transactions_wal.rs
+│   ├── phase4b_transactions_wal.rs
+│   └── phase5_special_features.rs
 └── docs/
     └── architecture.md
 ```
@@ -71,6 +74,10 @@ miniDB/
   - [x] Write-Ahead Logging (`.wal`) con checksums CRC32 IEEE 802.3.
   - [x] Recuperación automática tras fallos (*REDO* de transacciones confirmadas y descarte de incompletas/colas truncadas).
   - [x] Benchmarks ejecutables con `cargo run --release --example benchmark`.
+- [x] **Extras distintivos**:
+  - [x] **Modo Rayos X**: `.pages`, `.btree <tabla> <col>`, `.stats` y `.help`.
+  - [x] **SQL relacional completo**: `UPDATE ... SET ... WHERE`, `INNER JOIN` (**Hash Join** `O(N + M)`), `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` y `GROUP BY`.
+  - [x] **CSV atómico**: `.import` y `.export` compatibles con RFC 4180.
 
 ## Comandos útiles
 

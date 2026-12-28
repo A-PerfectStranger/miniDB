@@ -1,15 +1,53 @@
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use crate::error::{DbError, Result};
 use crate::parser::DataType;
 
 /// Valor tipado de una celda SQL en `miniDB`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Value {
     Int(i64),
+    Float(f64),
     Text(String),
     Bool(bool),
     Null,
+}
+
+fn canonical_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => canonical_f64_bits(*a) == canonical_f64_bits(*b),
+            (Value::Text(a), Value::Text(b)) => a == b,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Null, Value::Null) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Value {}
+
+impl Hash for Value {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Value::Int(n) => n.hash(state),
+            Value::Float(f) => canonical_f64_bits(*f).hash(state),
+            Value::Text(s) => s.hash(state),
+            Value::Bool(b) => b.hash(state),
+            Value::Null => {}
+        }
+    }
 }
 
 impl Value {
@@ -27,6 +65,7 @@ impl Value {
     pub fn type_name(&self) -> &'static str {
         match self {
             Value::Int(_) => "INT",
+            Value::Float(_) => "FLOAT",
             Value::Text(_) => "TEXT",
             Value::Bool(_) => "BOOL",
             Value::Null => "NULL",
@@ -38,6 +77,11 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Value::Int(n) => write!(f, "{n}"),
+            Value::Float(v) => {
+                // Evita ruido de punto flotante tipo `23.500000000000004` manteniendo precisión limpia.
+                let rounded = (v * 1_000_000.0).round() / 1_000_000.0;
+                write!(f, "{rounded}")
+            }
             Value::Text(s) => write!(f, "{s}"),
             Value::Bool(b) => write!(f, "{b}"),
             Value::Null => write!(f, "NULL"),
@@ -55,6 +99,7 @@ impl fmt::Display for Value {
 ///   tag 1u8 + [i64 LE (8 B)]    -> Int
 ///   tag 2u8 + [u32 LE][UTF-8]   -> Text
 ///   tag 3u8 + [0u8 | 1u8]       -> Bool
+///   tag 4u8 + [f64 LE (8 B)]    -> Float
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
@@ -65,6 +110,7 @@ const TAG_NULL: u8 = 0;
 const TAG_INT: u8 = 1;
 const TAG_TEXT: u8 = 2;
 const TAG_BOOL: u8 = 3;
+const TAG_FLOAT: u8 = 4;
 
 impl Row {
     pub fn new(values: Vec<Value>) -> Self {
@@ -91,6 +137,10 @@ impl Row {
                 Value::Bool(b) => {
                     out.push(TAG_BOOL);
                     out.push(u8::from(*b));
+                }
+                Value::Float(v) => {
+                    out.push(TAG_FLOAT);
+                    out.extend_from_slice(&v.to_le_bytes());
                 }
             }
         }
@@ -121,6 +171,10 @@ impl Row {
                         }
                     }
                 }
+                TAG_FLOAT => {
+                    let bits = read_i64_le(bytes, &mut cursor)? as u64;
+                    Value::Float(f64::from_bits(bits))
+                }
                 other => {
                     return Err(DbError::CorruptData(format!(
                         "etiqueta de tipo desconocida en fila: {other}"
@@ -142,15 +196,6 @@ impl Row {
 }
 
 /// Registro clave-valor serializable en formato binario para la Fase 2.
-///
-/// Formato binario explícito en Little-Endian con prefijos de longitud:
-/// ```text
-/// [key_len: u32 LE][key bytes UTF-8][val_len: u32 LE][val bytes UTF-8]
-/// ```
-///
-/// Usar prefijos de longitud en lugar de delimitadores (`\0`, `\n`, `,`)
-/// permite guardar cualquier texto arbitrario (incluyendo espacios, comas,
-/// saltos de línea o Unicode) sin necesidad de escapar caracteres.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KvRecord {
     pub key: String,
@@ -304,7 +349,6 @@ mod tests {
             Row::decode(&encoded),
             Err(DbError::CorruptData(_))
         ));
-        // Etiqueta de tipo desconocida (99)
         let bad_tag = vec![1, 0, 99];
         assert!(matches!(
             Row::decode(&bad_tag),

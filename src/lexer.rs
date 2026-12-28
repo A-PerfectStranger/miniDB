@@ -38,6 +38,16 @@ pub enum Keyword {
     Commit,
     Rollback,
     Transaction,
+    Update,
+    Set,
+    Inner,
+    Join,
+    Group,
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
 }
 
 /// Tipos de tokens que produce el analizador léxico.
@@ -50,6 +60,7 @@ pub enum TokenKind {
     LParen,
     RParen,
     Comma,
+    Dot,
     Semicolon,
     Star,
     Minus,
@@ -128,6 +139,10 @@ impl<'a> Lexer<'a> {
             b',' => {
                 self.pos += 1;
                 TokenKind::Comma
+            }
+            b'.' => {
+                self.pos += 1;
+                TokenKind::Dot
             }
             b';' => {
                 self.pos += 1;
@@ -327,6 +342,16 @@ fn keyword_from_str(s: &str) -> Option<Keyword> {
         "COMMIT" => Some(Keyword::Commit),
         "ROLLBACK" => Some(Keyword::Rollback),
         "TRANSACTION" => Some(Keyword::Transaction),
+        "UPDATE" => Some(Keyword::Update),
+        "SET" => Some(Keyword::Set),
+        "INNER" => Some(Keyword::Inner),
+        "JOIN" => Some(Keyword::Join),
+        "GROUP" => Some(Keyword::Group),
+        "COUNT" => Some(Keyword::Count),
+        "SUM" => Some(Keyword::Sum),
+        "AVG" => Some(Keyword::Avg),
+        "MIN" => Some(Keyword::Min),
+        "MAX" => Some(Keyword::Max),
         _ => None,
     }
 }

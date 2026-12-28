@@ -1,3 +1,5 @@
+use std::fmt;
+
 use crate::error::{DbError, Result};
 use crate::lexer::{Keyword, Lexer, Token, TokenKind};
 
@@ -15,6 +17,38 @@ pub struct ColumnDef {
     pub name: String,
     pub data_type: DataType,
     pub primary_key: bool,
+}
+
+/// Referencia a una columna, opcionalmente calificada con el nombre de su tabla (`users.age` o `age`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnRef {
+    pub table: Option<String>,
+    pub column: String,
+}
+
+impl ColumnRef {
+    pub fn unqualified(name: impl Into<String>) -> Self {
+        Self {
+            table: None,
+            column: name.into(),
+        }
+    }
+
+    pub fn qualified(table: impl Into<String>, column: impl Into<String>) -> Self {
+        Self {
+            table: Some(table.into()),
+            column: column.into(),
+        }
+    }
+}
+
+impl fmt::Display for ColumnRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.table {
+            Some(t) => write!(f, "{t}.{}", self.column),
+            None => write!(f, "{}", self.column),
+        }
+    }
 }
 
 /// Valor literal dentro de una sentencia SQL (`1`, `'Carlos'`, `TRUE`, `NULL`).
@@ -42,7 +76,7 @@ pub enum BinaryOp {
 /// Árbol de expresiones booleanas y de comparación para `WHERE`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
-    Column(String),
+    Column(ColumnRef),
     Literal(Literal),
     UnaryNot(Box<Expr>),
     Binary {
@@ -52,20 +86,66 @@ pub enum Expr {
     },
 }
 
-/// Proyección solicitada en `SELECT`.
+/// Funciones de agregación SQL soportadas en `SELECT`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SelectColumns {
-    /// `SELECT *`
+pub enum AggFunc {
+    CountStar,
+    Count(ColumnRef),
+    Sum(ColumnRef),
+    Avg(ColumnRef),
+    Min(ColumnRef),
+    Max(ColumnRef),
+}
+
+impl fmt::Display for AggFunc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AggFunc::CountStar => write!(f, "COUNT(*)"),
+            AggFunc::Count(c) => write!(f, "COUNT({c})"),
+            AggFunc::Sum(c) => write!(f, "SUM({c})"),
+            AggFunc::Avg(c) => write!(f, "AVG({c})"),
+            AggFunc::Min(c) => write!(f, "MIN({c})"),
+            AggFunc::Max(c) => write!(f, "MAX({c})"),
+        }
+    }
+}
+
+/// Elemento individual en la lista de proyección de un `SELECT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectItem {
+    /// `*`
     All,
-    /// `SELECT col1, col2, ...`
-    Named(Vec<String>),
+    /// Columna (`name` o `users.name`)
+    Column(ColumnRef),
+    /// Agregación (`COUNT(*)`, `SUM(amount)`, `AVG(age)`, ...)
+    Aggregate(AggFunc),
+}
+
+/// Cláusula `[INNER] JOIN <table> ON <left> = <right>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinClause {
+    pub table: String,
+    pub left: ColumnRef,
+    pub right: ColumnRef,
 }
 
 /// Cláusula `ORDER BY <columna> [ASC | DESC]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderByClause {
-    pub column: String,
+    pub column: ColumnRef,
     pub ascending: bool,
+}
+
+/// Cuerpo completo de una sentencia `SELECT` (alojado en `Box` para mantener pequeño el `Statement`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectStmt {
+    pub items: Vec<SelectItem>,
+    pub table: String,
+    pub join: Option<JoinClause>,
+    pub filter: Option<Expr>,
+    pub group_by: Option<ColumnRef>,
+    pub order_by: Option<OrderByClause>,
+    pub limit: Option<usize>,
 }
 
 /// Árbol de sintaxis abstracta (AST) de una sentencia SQL completa.
@@ -85,13 +165,12 @@ pub enum Statement {
         columns: Option<Vec<String>>,
         values: Vec<Literal>,
     },
-    Select {
-        columns: SelectColumns,
+    Update {
         table: String,
+        assignments: Vec<(String, Literal)>,
         filter: Option<Expr>,
-        order_by: Option<OrderByClause>,
-        limit: Option<usize>,
     },
+    Select(Box<SelectStmt>),
     Delete {
         table: String,
         filter: Option<Expr>,
@@ -146,6 +225,7 @@ impl Parser {
         match self.peek_kind() {
             TokenKind::Keyword(Keyword::Create) => self.parse_create(),
             TokenKind::Keyword(Keyword::Insert) => self.parse_insert(),
+            TokenKind::Keyword(Keyword::Update) => self.parse_update(),
             TokenKind::Keyword(Keyword::Select) => self.parse_select(),
             TokenKind::Keyword(Keyword::Delete) => self.parse_delete(),
             TokenKind::Keyword(Keyword::Drop) => self.parse_drop_table(),
@@ -302,27 +382,24 @@ impl Parser {
         })
     }
 
-    fn parse_select(&mut self) -> Result<Statement> {
-        self.expect_keyword(Keyword::Select)?;
-
-        let columns = if self.peek_kind() == &TokenKind::Star {
-            self.advance();
-            SelectColumns::All
-        } else {
-            let mut cols = Vec::new();
-            loop {
-                cols.push(self.expect_identifier("nombre de columna")?);
-                if self.peek_kind() == &TokenKind::Comma {
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
-            SelectColumns::Named(cols)
-        };
-
-        self.expect_keyword(Keyword::From)?;
+    fn parse_update(&mut self) -> Result<Statement> {
+        self.expect_keyword(Keyword::Update)?;
         let table = self.expect_identifier("nombre de tabla")?;
+        self.expect_keyword(Keyword::Set)?;
+
+        let mut assignments = Vec::new();
+        loop {
+            let col = self.expect_identifier("nombre de columna")?;
+            self.expect_token(&TokenKind::Eq, "'='")?;
+            let val = self.parse_literal()?;
+            assignments.push((col, val));
+
+            if self.peek_kind() == &TokenKind::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
 
         let filter = if self.peek_kind() == &TokenKind::Keyword(Keyword::Where) {
             self.advance();
@@ -331,10 +408,70 @@ impl Parser {
             None
         };
 
+        Ok(Statement::Update {
+            table,
+            assignments,
+            filter,
+        })
+    }
+
+    fn parse_select(&mut self) -> Result<Statement> {
+        self.expect_keyword(Keyword::Select)?;
+
+        let mut items = Vec::new();
+        loop {
+            items.push(self.parse_select_item()?);
+            if self.peek_kind() == &TokenKind::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+
+        self.expect_keyword(Keyword::From)?;
+        let table = self.expect_identifier("nombre de tabla")?;
+
+        // `[INNER] JOIN <tabla> ON <col1> = <col2>` opcional
+        let join = if self.peek_kind() == &TokenKind::Keyword(Keyword::Inner)
+            || self.peek_kind() == &TokenKind::Keyword(Keyword::Join)
+        {
+            if self.peek_kind() == &TokenKind::Keyword(Keyword::Inner) {
+                self.advance();
+            }
+            self.expect_keyword(Keyword::Join)?;
+            let join_table = self.expect_identifier("nombre de tabla en JOIN")?;
+            self.expect_keyword(Keyword::On)?;
+            let left = self.parse_column_ref("columna izquierda en ON")?;
+            self.expect_token(&TokenKind::Eq, "'='")?;
+            let right = self.parse_column_ref("columna derecha en ON")?;
+            Some(JoinClause {
+                table: join_table,
+                left,
+                right,
+            })
+        } else {
+            None
+        };
+
+        let filter = if self.peek_kind() == &TokenKind::Keyword(Keyword::Where) {
+            self.advance();
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        let group_by = if self.peek_kind() == &TokenKind::Keyword(Keyword::Group) {
+            self.advance();
+            self.expect_keyword(Keyword::By)?;
+            Some(self.parse_column_ref("columna en GROUP BY")?)
+        } else {
+            None
+        };
+
         let order_by = if self.peek_kind() == &TokenKind::Keyword(Keyword::Order) {
             self.advance();
             self.expect_keyword(Keyword::By)?;
-            let column = self.expect_identifier("columna para ORDER BY")?;
+            let column = self.parse_column_ref("columna para ORDER BY")?;
             let ascending = match self.peek_kind() {
                 TokenKind::Keyword(Keyword::Asc) => {
                     self.advance();
@@ -369,13 +506,78 @@ impl Parser {
             None
         };
 
-        Ok(Statement::Select {
-            columns,
+        Ok(Statement::Select(Box::new(SelectStmt {
+            items,
             table,
+            join,
             filter,
+            group_by,
             order_by,
             limit,
-        })
+        })))
+    }
+
+    fn parse_select_item(&mut self) -> Result<SelectItem> {
+        match self.peek_kind() {
+            TokenKind::Star => {
+                self.advance();
+                Ok(SelectItem::All)
+            }
+            TokenKind::Keyword(Keyword::Count) => {
+                self.advance();
+                self.expect_token(&TokenKind::LParen, "'('")?;
+                let agg = if self.peek_kind() == &TokenKind::Star {
+                    self.advance();
+                    AggFunc::CountStar
+                } else {
+                    AggFunc::Count(self.parse_column_ref("columna en COUNT")?)
+                };
+                self.expect_token(&TokenKind::RParen, "')'")?;
+                Ok(SelectItem::Aggregate(agg))
+            }
+            TokenKind::Keyword(Keyword::Sum) => {
+                self.advance();
+                self.expect_token(&TokenKind::LParen, "'('")?;
+                let col = self.parse_column_ref("columna en SUM")?;
+                self.expect_token(&TokenKind::RParen, "')'")?;
+                Ok(SelectItem::Aggregate(AggFunc::Sum(col)))
+            }
+            TokenKind::Keyword(Keyword::Avg) => {
+                self.advance();
+                self.expect_token(&TokenKind::LParen, "'('")?;
+                let col = self.parse_column_ref("columna en AVG")?;
+                self.expect_token(&TokenKind::RParen, "')'")?;
+                Ok(SelectItem::Aggregate(AggFunc::Avg(col)))
+            }
+            TokenKind::Keyword(Keyword::Min) => {
+                self.advance();
+                self.expect_token(&TokenKind::LParen, "'('")?;
+                let col = self.parse_column_ref("columna en MIN")?;
+                self.expect_token(&TokenKind::RParen, "')'")?;
+                Ok(SelectItem::Aggregate(AggFunc::Min(col)))
+            }
+            TokenKind::Keyword(Keyword::Max) => {
+                self.advance();
+                self.expect_token(&TokenKind::LParen, "'('")?;
+                let col = self.parse_column_ref("columna en MAX")?;
+                self.expect_token(&TokenKind::RParen, "')'")?;
+                Ok(SelectItem::Aggregate(AggFunc::Max(col)))
+            }
+            _ => Ok(SelectItem::Column(
+                self.parse_column_ref("nombre de columna")?,
+            )),
+        }
+    }
+
+    fn parse_column_ref(&mut self, role: &str) -> Result<ColumnRef> {
+        let first = self.expect_identifier(role)?;
+        if self.peek_kind() == &TokenKind::Dot {
+            self.advance();
+            let col = self.expect_identifier("nombre de columna después de '.'")?;
+            Ok(ColumnRef::qualified(first, col))
+        } else {
+            Ok(ColumnRef::unqualified(first))
+        }
     }
 
     fn parse_delete(&mut self) -> Result<Statement> {
@@ -480,9 +682,9 @@ impl Parser {
                 self.expect_token(&TokenKind::RParen, "')'")?;
                 Ok(expr)
             }
-            TokenKind::Identifier(name) => {
-                self.advance();
-                Ok(Expr::Column(name))
+            TokenKind::Identifier(_) => {
+                let col_ref = self.parse_column_ref("nombre de columna")?;
+                Ok(Expr::Column(col_ref))
             }
             TokenKind::Integer(_)
             | TokenKind::Minus
@@ -640,6 +842,33 @@ mod tests {
     }
 
     #[test]
+    fn parses_update_join_and_aggregates() {
+        assert_eq!(
+            Parser::parse_sql("UPDATE users SET age = 26, name = 'Laura M' WHERE id = 2;").unwrap(),
+            Statement::Update {
+                table: "users".into(),
+                assignments: vec![
+                    ("age".into(), Literal::Int(26)),
+                    ("name".into(), Literal::Text("Laura M".into())),
+                ],
+                filter: Some(Expr::Binary {
+                    left: Box::new(Expr::Column(ColumnRef::unqualified("id"))),
+                    op: BinaryOp::Eq,
+                    right: Box::new(Expr::Literal(Literal::Int(2))),
+                }),
+            }
+        );
+
+        let join_sql = "SELECT users.name, COUNT(orders.id), SUM(orders.total) FROM users INNER JOIN orders ON users.id = orders.user_id GROUP BY users.name ORDER BY users.name ASC;";
+        let stmt = Parser::parse_sql(join_sql).unwrap();
+        assert!(matches!(
+            stmt,
+            Statement::Select(ref sel)
+                if sel.join.is_some() && sel.group_by.is_some() && sel.order_by.is_some()
+        ));
+    }
+
+    #[test]
     fn parses_create_index_order_by_limit_and_explain() {
         assert_eq!(
             Parser::parse_sql("CREATE INDEX idx_age ON users (age);").unwrap(),
@@ -656,20 +885,22 @@ mod tests {
         .unwrap();
         assert_eq!(
             stmt,
-            Statement::Explain(Box::new(Statement::Select {
-                columns: SelectColumns::Named(vec!["name".into()]),
+            Statement::Explain(Box::new(Statement::Select(Box::new(SelectStmt {
+                items: vec![SelectItem::Column(ColumnRef::unqualified("name"))],
                 table: "users".into(),
+                join: None,
                 filter: Some(Expr::Binary {
-                    left: Box::new(Expr::Column("age".into())),
+                    left: Box::new(Expr::Column(ColumnRef::unqualified("age"))),
                     op: BinaryOp::Gt,
                     right: Box::new(Expr::Literal(Literal::Int(18))),
                 }),
+                group_by: None,
                 order_by: Some(OrderByClause {
-                    column: "age".into(),
+                    column: ColumnRef::unqualified("age"),
                     ascending: false,
                 }),
                 limit: Some(5),
-            }))
+            }))))
         );
     }
 
@@ -694,33 +925,35 @@ mod tests {
             Parser::parse_sql("SELECT name FROM users WHERE a = 1 OR b = 2 AND c > 3;").unwrap();
         assert_eq!(
             stmt,
-            Statement::Select {
-                columns: SelectColumns::Named(vec!["name".into()]),
+            Statement::Select(Box::new(SelectStmt {
+                items: vec![SelectItem::Column(ColumnRef::unqualified("name"))],
                 table: "users".into(),
+                join: None,
                 filter: Some(Expr::Binary {
                     left: Box::new(Expr::Binary {
-                        left: Box::new(Expr::Column("a".into())),
+                        left: Box::new(Expr::Column(ColumnRef::unqualified("a"))),
                         op: BinaryOp::Eq,
                         right: Box::new(Expr::Literal(Literal::Int(1))),
                     }),
                     op: BinaryOp::Or,
                     right: Box::new(Expr::Binary {
                         left: Box::new(Expr::Binary {
-                            left: Box::new(Expr::Column("b".into())),
+                            left: Box::new(Expr::Column(ColumnRef::unqualified("b"))),
                             op: BinaryOp::Eq,
                             right: Box::new(Expr::Literal(Literal::Int(2))),
                         }),
                         op: BinaryOp::And,
                         right: Box::new(Expr::Binary {
-                            left: Box::new(Expr::Column("c".into())),
+                            left: Box::new(Expr::Column(ColumnRef::unqualified("c"))),
                             op: BinaryOp::Gt,
                             right: Box::new(Expr::Literal(Literal::Int(3))),
                         }),
                     }),
                 }),
+                group_by: None,
                 order_by: None,
                 limit: None,
-            }
+            }))
         );
     }
 

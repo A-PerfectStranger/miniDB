@@ -265,6 +265,17 @@ impl Database {
         self.tables.delete_rows(&mut self.pager, table_name, rids)
     }
 
+    pub fn update_row(
+        &mut self,
+        table_name: &str,
+        old_rid: RecordId,
+        old_row: &Row,
+        new_row: &Row,
+    ) -> Result<RecordId> {
+        self.tables
+            .update_row(&mut self.pager, table_name, old_rid, old_row, new_row)
+    }
+
     pub fn table_names(&self) -> Vec<String> {
         self.tables.table_names()
     }
@@ -275,6 +286,18 @@ impl Database {
 
     pub fn cache_stats(&self) -> CacheStats {
         self.pager.stats()
+    }
+
+    pub fn kv_page_chain(&self) -> &[PageId] {
+        &self.kv_page_chain
+    }
+
+    pub fn pager(&self) -> &Pager {
+        &self.pager
+    }
+
+    pub fn pager_mut(&mut self) -> &mut Pager {
+        &mut self.pager
     }
 }
 
