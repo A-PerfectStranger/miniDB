@@ -1,4 +1,5 @@
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 
 use crate::command::parse_command;
 use crate::error::Result;
@@ -19,6 +20,13 @@ impl Repl {
         Self {
             executor: Executor::new(),
         }
+    }
+
+    /// Crea una sesión de consola conectada a un archivo `.db` persistente en disco.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self {
+            executor: Executor::open(path)?,
+        })
     }
 
     /// Ejecuta el REPL conectado a la entrada y salida estándar (`stdin`/`stdout`).

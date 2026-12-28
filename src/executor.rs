@@ -1,6 +1,8 @@
+use std::path::Path;
+
 use crate::command::Command;
 use crate::error::Result;
-use crate::storage::MemoryStore;
+use crate::storage::KvStore;
 
 /// Resultado estructurado que produce el motor al ejecutar un comando.
 ///
@@ -24,30 +26,37 @@ pub enum ExecutionResult {
 /// Motor de ejecución de miniDB.
 #[derive(Debug, Default)]
 pub struct Executor {
-    store: MemoryStore,
+    store: KvStore,
 }
 
 impl Executor {
     /// Crea un ejecutor respaldado por un almacén en memoria vacío.
     pub fn new() -> Self {
         Self {
-            store: MemoryStore::new(),
+            store: KvStore::in_memory(),
         }
+    }
+
+    /// Crea un ejecutor respaldado por un archivo `.db` persistente en disco.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self {
+            store: KvStore::open(path)?,
+        })
     }
 
     /// Ejecuta un [`Command`] sobre el almacén actual.
     pub fn execute(&mut self, command: Command) -> Result<ExecutionResult> {
         match command {
             Command::Set { key, value } => {
-                self.store.set(key, value);
+                self.store.set(key, value)?;
                 Ok(ExecutionResult::Ok)
             }
             Command::Get { key } => {
-                let value = self.store.get(&key).map(ToOwned::to_owned);
+                let value = self.store.get(&key)?;
                 Ok(ExecutionResult::Value(value))
             }
             Command::Delete { key } => {
-                let removed = self.store.delete(&key);
+                let removed = self.store.delete(&key)?;
                 Ok(ExecutionResult::Deleted(removed))
             }
             Command::Exit => Ok(ExecutionResult::Exit),
@@ -56,7 +65,7 @@ impl Executor {
     }
 
     /// Expone una vista de solo lectura al almacén (útil para diagnóstico y pruebas).
-    pub fn store(&self) -> &MemoryStore {
+    pub fn store(&self) -> &KvStore {
         &self.store
     }
 }

@@ -1,10 +1,19 @@
-use std::collections::HashMap;
+pub mod disk_kv;
+pub mod pager;
+pub mod row;
+pub mod slotted_page;
 
-/// Almacén clave-valor completamente en memoria para la Fase 1.
-///
-/// Encapsular el `HashMap` detrás de una estructura propia nos da una frontera
-/// limpia de almacenamiento: en la Fase 2 introduciremos el `Pager` y el formato
-/// binario en disco dentro de este mismo módulo `storage/`.
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::error::Result;
+
+pub use disk_kv::DiskKvStore;
+pub use pager::{DbHeader, PAGE_SIZE, Page, PageId, Pager};
+pub use row::KvRecord;
+pub use slotted_page::{MAX_RECORD_SIZE, RecordId, SlottedPage};
+
+/// Almacén clave-valor completamente en memoria (usado cuando `minidb` se abre sin archivo).
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     data: HashMap<String, String>,
@@ -42,6 +51,69 @@ impl MemoryStore {
     /// Indica si el almacén no contiene entradas.
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
+    }
+}
+
+/// Fachada unificada de almacenamiento: soporta modo en memoria y modo persistente en disco.
+///
+/// Usar un `enum` en lugar de un trait object (`Box<dyn ...>`) nos da despacho
+/// estático sin costo en tiempo de ejecución ni indirecciones innecesarias.
+#[derive(Debug)]
+pub enum KvStore {
+    Memory(MemoryStore),
+    Disk(DiskKvStore),
+}
+
+impl Default for KvStore {
+    fn default() -> Self {
+        Self::in_memory()
+    }
+}
+
+impl KvStore {
+    /// Crea un almacén temporal en memoria.
+    pub fn in_memory() -> Self {
+        Self::Memory(MemoryStore::new())
+    }
+
+    /// Abre o crea un almacén persistente respaldado por un archivo `.db`.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self::Disk(DiskKvStore::open(path)?))
+    }
+
+    pub fn set(&mut self, key: String, value: String) -> Result<Option<String>> {
+        match self {
+            Self::Memory(mem) => Ok(mem.set(key, value)),
+            Self::Disk(disk) => disk.set(key, value),
+        }
+    }
+
+    pub fn get(&mut self, key: &str) -> Result<Option<String>> {
+        match self {
+            Self::Memory(mem) => Ok(mem.get(key).map(ToOwned::to_owned)),
+            Self::Disk(disk) => disk.get(key),
+        }
+    }
+
+    pub fn delete(&mut self, key: &str) -> Result<bool> {
+        match self {
+            Self::Memory(mem) => Ok(mem.delete(key)),
+            Self::Disk(disk) => disk.delete(key),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Memory(mem) => mem.len(),
+            Self::Disk(disk) => disk.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Memory(mem) => mem.is_empty(),
+            Self::Disk(disk) => disk.is_empty(),
+        }
     }
 }
 

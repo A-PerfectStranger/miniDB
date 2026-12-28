@@ -14,7 +14,11 @@ pub enum DbError {
     SyntaxError(String),
     /// El usuario ingresó un comando que miniDB no reconoce.
     UnknownCommand(String),
-    /// Error de entrada/salida (terminal, y a partir de la Fase 2, archivos en disco).
+    /// El archivo de base de datos o una de sus páginas tiene formato inválido o corrupto.
+    CorruptData(String),
+    /// Un registro excede el tamaño máximo que cabe en una sola página.
+    RecordTooLarge { size: usize, max: usize },
+    /// Error de entrada/salida (terminal o archivo en disco).
     Io(io::Error),
 }
 
@@ -23,6 +27,13 @@ impl fmt::Display for DbError {
         match self {
             DbError::SyntaxError(msg) => write!(f, "error de sintaxis: {msg}"),
             DbError::UnknownCommand(cmd) => write!(f, "comando desconocido: '{cmd}'"),
+            DbError::CorruptData(msg) => write!(f, "datos corruptos: {msg}"),
+            DbError::RecordTooLarge { size, max } => {
+                write!(
+                    f,
+                    "registro demasiado grande: {size} bytes (máximo permitido: {max} bytes)"
+                )
+            }
             DbError::Io(err) => write!(f, "error de E/S: {err}"),
         }
     }
