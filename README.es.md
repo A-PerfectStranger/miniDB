@@ -1,10 +1,20 @@
-# miniDB
+<div align="center">
+
+<pre>
+             _       _ ____  ____&#32;&#32;
+ _ __ ___   (_)_ __ (_)  _ \| __ )&#32;
+| '_ ` _ \  | | '_ \| | | | |  _ \&#32;
+| | | | | | | | | | | | |_| | |_) |
+|_| |_| |_| |_|_| |_|_|____/|____/&#32;
+</pre>
 
 [English](README.md) · [Arquitectura](docs/architecture.md) · [Versiones](https://github.com/A-PerfectStranger/miniDB/releases) · [Licencia MIT](LICENSE)
 
+</div>
+
 **Ejecuta una consulta SQL, examina su plan y mira el índice que utilizó.** miniDB es una base de datos relacional local con una consola interactiva. Está escrita en Rust con la biblioteca estándar. Puedes seguir una consulta desde el texto SQL hasta las páginas de 4 KiB donde se guardan las filas.
 
-![Sesión de consola con consultas SQL y el modo Rayos X](docs/demo.gif)
+![miniDB muestra la tabla users, compara SeqScan e IndexScan y dibuja las claves del índice de edad](docs/demo.gif)
 
 ## Primera consulta
 
