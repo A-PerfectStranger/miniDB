@@ -48,6 +48,18 @@ pub enum Keyword {
     Avg,
     Min,
     Max,
+    Left,
+    Outer,
+    Having,
+    Alter,
+    Add,
+    Column,
+    Distinct,
+    Is,
+    Like,
+    Between,
+    If,
+    Exists,
 }
 
 /// Tipos de tokens que produce el analizador léxico.
@@ -352,6 +364,18 @@ fn keyword_from_str(s: &str) -> Option<Keyword> {
         "AVG" => Some(Keyword::Avg),
         "MIN" => Some(Keyword::Min),
         "MAX" => Some(Keyword::Max),
+        "LEFT" => Some(Keyword::Left),
+        "OUTER" => Some(Keyword::Outer),
+        "HAVING" => Some(Keyword::Having),
+        "ALTER" => Some(Keyword::Alter),
+        "ADD" => Some(Keyword::Add),
+        "COLUMN" => Some(Keyword::Column),
+        "DISTINCT" => Some(Keyword::Distinct),
+        "IS" => Some(Keyword::Is),
+        "LIKE" => Some(Keyword::Like),
+        "BETWEEN" => Some(Keyword::Between),
+        "IF" => Some(Keyword::If),
+        "EXISTS" => Some(Keyword::Exists),
         _ => None,
     }
 }
@@ -362,8 +386,9 @@ mod tests {
 
     #[test]
     fn tokenizes_select_with_where_and_operators() {
-        let tokens = Lexer::tokenize("SELECT name, age FROM users WHERE age >= 18 AND name != 'Ana';")
-            .unwrap();
+        let tokens =
+            Lexer::tokenize("SELECT name, age FROM users WHERE age >= 18 AND name != 'Ana';")
+                .unwrap();
         let kinds: Vec<TokenKind> = tokens.into_iter().map(|t| t.kind).collect();
         assert_eq!(
             kinds,
@@ -392,9 +417,11 @@ mod tests {
     fn handles_escaped_quotes_unicode_and_comments() {
         let sql = "-- consulta de prueba\nINSERT INTO users VALUES (1, 'O''Connor Café');";
         let tokens = Lexer::tokenize(sql).unwrap();
-        assert!(tokens
-            .iter()
-            .any(|t| t.kind == TokenKind::StringLiteral("O'Connor Café".into())));
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::StringLiteral("O'Connor Café".into()))
+        );
     }
 
     #[test]

@@ -1,7 +1,17 @@
 [package]
 name = "minidb"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
-description = "Motor de base de datos relacional construido desde cero en Rust"
+license = "MIT"
+repository = "https://github.com/A-PerfectStranger/miniDB"
+description = "A zero-dependency relational database engine written from scratch in pure Rust with 4 KiB pages, on-disk B+ Trees, LRU buffer pool, WAL with CRC32 crash recovery, and live X-Ray inspection"
+keywords = ["database", "sql", "btree", "wal", "rust"]
+categories = ["database-implementations", "command-line-utilities"]
 
 [dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

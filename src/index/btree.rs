@@ -208,13 +208,17 @@ impl InternalNode {
         let mut children = Vec::with_capacity(key_count + 1);
         let mut offset = BTREE_HEADER_SIZE;
 
-        children.push(u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap()));
+        children.push(u32::from_le_bytes(
+            buf[offset..offset + 4].try_into().unwrap(),
+        ));
         offset += CHILD_PTR_SIZE;
 
         for _ in 0..key_count {
             keys.push(IndexKey::read_from(&buf[offset..offset + INDEX_KEY_SIZE]));
             offset += INDEX_KEY_SIZE;
-            children.push(u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap()));
+            children.push(u32::from_le_bytes(
+                buf[offset..offset + 4].try_into().unwrap(),
+            ));
             offset += CHILD_PTR_SIZE;
         }
 
@@ -261,12 +265,7 @@ impl BPlusTree {
 
     /// Inserta `(key, rid)` en el árbol. Devuelve el (posiblemente nuevo) `root_page`
     /// si la raíz se dividió y el árbol creció un nivel de altura.
-    pub fn insert(
-        pager: &mut Pager,
-        root_page: PageId,
-        key: i64,
-        rid: RecordId,
-    ) -> Result<PageId> {
+    pub fn insert(pager: &mut Pager, root_page: PageId, key: i64, rid: RecordId) -> Result<PageId> {
         Self::insert_with_limits(
             pager,
             root_page,
@@ -303,12 +302,7 @@ impl BPlusTree {
     }
 
     /// Elimina la entrada exacta `(key, rid)` de su hoja. Devuelve `true` si existía.
-    pub fn delete(
-        pager: &mut Pager,
-        root_page: PageId,
-        key: i64,
-        rid: RecordId,
-    ) -> Result<bool> {
+    pub fn delete(pager: &mut Pager, root_page: PageId, key: i64, rid: RecordId) -> Result<bool> {
         let target = IndexKey::new(key, rid);
         let leaf_id = find_leaf_page(pager, root_page, Some(target))?;
         let mut leaf = LeafNode::read(pager.read_page(leaf_id)?.data())?;
@@ -327,12 +321,25 @@ impl BPlusTree {
 
     /// Busca todos los [`RecordId`] dentro de `range` descendiendo en `O(log N)` a la
     /// primera hoja candidata y recorriendo las hojas enlazadas (`next_leaf`) en orden.
+    ///
+    /// Realiza búsqueda binaria **zero-allocation** directamente sobre los bytes de
+    /// cada página de 4 KiB en la caché LRU, sin reservar vectores intermedios.
     pub fn search_range(
         pager: &mut Pager,
         root_page: PageId,
         range: KeyRange,
     ) -> Result<Vec<RecordId>> {
-        if range.is_empty() {
+        Self::search_range_limited(pager, root_page, range, None)
+    }
+
+    /// Variante de [`BPlusTree::search_range`] con corte temprano cuando se alcanza `limit`.
+    pub fn search_range_limited(
+        pager: &mut Pager,
+        root_page: PageId,
+        range: KeyRange,
+        limit: Option<usize>,
+    ) -> Result<Vec<RecordId>> {
+        if range.is_empty() || limit == Some(0) {
             return Ok(Vec::new());
         }
 
@@ -346,25 +353,60 @@ impl BPlusTree {
         };
 
         let mut leaf_id = find_leaf_page(pager, root_page, start_key)?;
-        let mut results = Vec::new();
-        let mut visited = HashSet::new();
+        let mut results = match limit {
+            Some(n) => Vec::with_capacity(n.min(256)),
+            None => Vec::new(),
+        };
+        let max_hops = pager.page_count() as usize + 1;
+        let mut hops = 0usize;
+        let mut is_first_leaf = true;
 
         while leaf_id != 0 {
-            if !visited.insert(leaf_id) {
+            hops += 1;
+            if hops > max_hops {
                 return Err(DbError::CorruptData(format!(
                     "ciclo detectado en hojas del B+ Tree en la página {leaf_id}"
                 )));
             }
-            let leaf = LeafNode::read(pager.read_page(leaf_id)?.data())?;
-            for entry in &leaf.entries {
+            let buf = pager.read_page(leaf_id)?.data();
+            if buf[0] != PAGE_TYPE_BTREE_LEAF {
+                return Err(DbError::CorruptData(format!(
+                    "se esperaba nodo hoja B+ Tree, se encontró tipo {}",
+                    buf[0]
+                )));
+            }
+            let count = usize::from(u16::from_le_bytes([buf[2], buf[3]]));
+            if count > DEFAULT_MAX_LEAF_KEYS {
+                return Err(DbError::CorruptData(format!(
+                    "nodo hoja B+ Tree corrupto: count={count}"
+                )));
+            }
+            let next_leaf = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+
+            // En la primera hoja usamos búsqueda binaria directa sobre los bytes sin copiar nada.
+            let start_idx = if is_first_leaf {
+                is_first_leaf = false;
+                match start_key {
+                    None => 0,
+                    Some(target) => raw_leaf_lower_bound(buf, count, target),
+                }
+            } else {
+                0
+            };
+
+            for i in start_idx..count {
+                let entry = raw_leaf_entry(buf, i);
                 if range.exceeds_upper(entry.key) {
                     return Ok(results);
                 }
                 if range.matches(entry.key) {
                     results.push(entry.record_id());
+                    if limit.is_some_and(|max| results.len() >= max) {
+                        return Ok(results);
+                    }
                 }
             }
-            leaf_id = leaf.next_leaf;
+            leaf_id = next_leaf;
         }
 
         Ok(results)
@@ -382,12 +424,11 @@ impl BPlusTree {
                     "ciclo detectado calculando altura del B+ Tree".into(),
                 ));
             }
-            let page_type = pager.read_page(current)?.data()[0];
-            match page_type {
+            let buf = pager.read_page(current)?.data();
+            match buf[0] {
                 PAGE_TYPE_BTREE_LEAF => return Ok(height),
                 PAGE_TYPE_BTREE_INTERNAL => {
-                    let node = InternalNode::read(pager.read_page(current)?.data())?;
-                    current = node.children[0];
+                    current = raw_internal_child(buf, 0);
                     height += 1;
                 }
                 other => {
@@ -573,31 +614,87 @@ fn render_node_ascii(
     Ok(())
 }
 
+#[inline]
+fn raw_leaf_entry(buf: &[u8; PAGE_SIZE], idx: usize) -> IndexKey {
+    let offset = BTREE_HEADER_SIZE + idx * INDEX_KEY_SIZE;
+    IndexKey::read_from(&buf[offset..offset + INDEX_KEY_SIZE])
+}
+
+#[inline]
+fn raw_leaf_lower_bound(buf: &[u8; PAGE_SIZE], count: usize, target: IndexKey) -> usize {
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if raw_leaf_entry(buf, mid) < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+const INTERNAL_SLOT_STRIDE: usize = INDEX_KEY_SIZE + CHILD_PTR_SIZE;
+
+#[inline]
+fn raw_internal_child(buf: &[u8; PAGE_SIZE], idx: usize) -> PageId {
+    let offset = BTREE_HEADER_SIZE + idx * INTERNAL_SLOT_STRIDE;
+    u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap())
+}
+
+#[inline]
+fn raw_internal_key(buf: &[u8; PAGE_SIZE], idx: usize) -> IndexKey {
+    let offset = BTREE_HEADER_SIZE + CHILD_PTR_SIZE + idx * INTERNAL_SLOT_STRIDE;
+    IndexKey::read_from(&buf[offset..offset + INDEX_KEY_SIZE])
+}
+
+#[inline]
+fn raw_internal_child_index(buf: &[u8; PAGE_SIZE], key_count: usize, target: IndexKey) -> usize {
+    let mut lo = 0usize;
+    let mut hi = key_count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if raw_internal_key(buf, mid) <= target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 fn find_leaf_page(
     pager: &mut Pager,
     root_page: PageId,
     target: Option<IndexKey>,
 ) -> Result<PageId> {
     let mut current = root_page;
-    let mut visited = HashSet::new();
+    let mut depth = 0usize;
 
     loop {
-        if !visited.insert(current) {
+        depth += 1;
+        if depth > 64 {
             return Err(DbError::CorruptData(format!(
                 "ciclo detectado descendiendo por el B+ Tree en la página {current}"
             )));
         }
 
-        let page_type = pager.read_page(current)?.data()[0];
-        match page_type {
+        let buf = pager.read_page(current)?.data();
+        match buf[0] {
             PAGE_TYPE_BTREE_LEAF => return Ok(current),
             PAGE_TYPE_BTREE_INTERNAL => {
-                let node = InternalNode::read(pager.read_page(current)?.data())?;
+                let key_count = usize::from(u16::from_le_bytes([buf[2], buf[3]]));
+                if key_count > DEFAULT_MAX_INTERNAL_KEYS {
+                    return Err(DbError::CorruptData(format!(
+                        "nodo interno B+ Tree corrupto: key_count={key_count}"
+                    )));
+                }
                 let child_idx = match target {
                     None => 0,
-                    Some(key) => node.keys.partition_point(|sep| sep <= &key),
+                    Some(key) => raw_internal_child_index(buf, key_count, key),
                 };
-                current = node.children[child_idx];
+                current = raw_internal_child(buf, child_idx);
             }
             other => {
                 return Err(DbError::CorruptData(format!(

@@ -57,7 +57,10 @@ fn update_maintains_btree_indexes_relocates_pages_and_enforces_pk() {
         // Actualizar edad y nombre grande (sincroniza índice secundario `idx_age`)
         let big_name = "Laura ".to_string() + &"X".repeat(2500);
         let upd_sql = format!("UPDATE users SET age = 31, name = '{big_name}' WHERE id = 2;");
-        assert_eq!(exec.execute_sql(&upd_sql).unwrap(), ExecutionResult::RowsUpdated(1));
+        assert_eq!(
+            exec.execute_sql(&upd_sql).unwrap(),
+            ExecutionResult::RowsUpdated(1)
+        );
 
         // El valor viejo (25) ya no debe encontrarse en el índice; el nuevo (31) sí
         let old_lookup = exec
@@ -221,9 +224,15 @@ fn xray_dot_commands_render_pages_btree_stats_and_help() {
     repl.run(Cursor::new(script.as_bytes()), &mut out).unwrap();
     let text = String::from_utf8(out).unwrap();
 
-    assert!(text.contains("=== miniDB Rayos X: Estadísticas ==="), "{text}");
+    assert!(
+        text.contains("=== miniDB Rayos X: Estadísticas ==="),
+        "{text}"
+    );
     assert!(text.contains("Buffer Pool LRU:"), "{text}");
-    assert!(text.contains("=== miniDB Rayos X: Mapa de Páginas"), "{text}");
+    assert!(
+        text.contains("=== miniDB Rayos X: Mapa de Páginas"),
+        "{text}"
+    );
     assert!(text.contains("MINIDB01 v1"), "{text}");
     assert!(text.contains("Slotted |"), "{text}");
     assert!(text.contains("B+Inner |"), "{text}");
@@ -263,15 +272,21 @@ fn csv_export_import_roundtrip_and_atomic_rollback_on_bad_row() {
     repl.run(Cursor::new(script.as_bytes()), &mut out).unwrap();
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("OK (2 filas exportadas"), "{text}");
-    assert!(text.contains("OK (2 filas importadas en 'copy_people')"), "{text}");
+    assert!(
+        text.contains("OK (2 filas importadas en 'copy_people')"),
+        "{text}"
+    );
     assert!(
         text.contains("1\tPérez, Carlos\t22\ttrue\n2\tLaura \"Dev\"\tNULL\tfalse\n"),
         "{text}"
     );
 
     // Probar atomicidad: un CSV con error en la línea 3 no debe insertar nada
-    fs::write(bad_csv.path(), "id,name,age,active\n10,Valido,20,true\n11,Malo,no_es_entero,false\n")
-        .unwrap();
+    fs::write(
+        bad_csv.path(),
+        "id,name,age,active\n10,Valido,20,true\n11,Malo,no_es_entero,false\n",
+    )
+    .unwrap();
 
     let mut repl2 = Repl::open(db_file.path()).unwrap();
     let script2 = format!(
@@ -281,9 +296,14 @@ fn csv_export_import_roundtrip_and_atomic_rollback_on_bad_row() {
          EXIT\n"
     );
     let mut out2 = Vec::new();
-    repl2.run(Cursor::new(script2.as_bytes()), &mut out2).unwrap();
+    repl2
+        .run(Cursor::new(script2.as_bytes()), &mut out2)
+        .unwrap();
     let text2 = String::from_utf8(out2).unwrap();
-    assert!(text2.contains("Error: error de ejecución: CSV línea 3"), "{text2}");
+    assert!(
+        text2.contains("Error: error de ejecución: CSV línea 3"),
+        "{text2}"
+    );
     assert!(text2.contains("COUNT(*)\n0\n"), "{text2}");
 }
 
@@ -357,4 +377,157 @@ INSERT INTO books VALUES (2, 'Bases de Datos', 320);
     repl.run(Cursor::new(script.as_bytes()), &mut out).unwrap();
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("id\ttitle\n1\tRust; Sistemas\n"), "{text}");
+}
+
+#[test]
+fn left_join_having_distinct_like_between_is_null_alter_and_drop_index() {
+    let db_file = TempFile::new("advanced_sql", "db");
+
+    {
+        let mut exec = Executor::open(db_file.path()).unwrap();
+        exec.execute_sql(
+            "CREATE TABLE IF NOT EXISTS users (id INT PRIMARY KEY, name TEXT, age INT);",
+        )
+        .unwrap();
+        // Idempotencia con IF NOT EXISTS
+        exec.execute_sql("CREATE TABLE IF NOT EXISTS users (id INT);")
+            .unwrap();
+        exec.execute_sql("CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, amount INT);")
+            .unwrap();
+        exec.execute_sql("CREATE INDEX IF NOT EXISTS idx_u_age ON users (age);")
+            .unwrap();
+
+        exec.execute_sql("INSERT INTO users VALUES (1, 'Carlos', 22);")
+            .unwrap();
+        exec.execute_sql("INSERT INTO users VALUES (2, 'Laura', 25);")
+            .unwrap();
+        exec.execute_sql("INSERT INTO users VALUES (3, 'Mateo', 25);")
+            .unwrap();
+        exec.execute_sql("INSERT INTO users VALUES (4, 'Lucia', NULL);")
+            .unwrap();
+
+        exec.execute_sql("INSERT INTO orders VALUES (10, 1, 50);")
+            .unwrap();
+        exec.execute_sql("INSERT INTO orders VALUES (11, 2, 120);")
+            .unwrap();
+        exec.execute_sql("INSERT INTO orders VALUES (12, 2, 80);")
+            .unwrap();
+
+        // FastHeaderCount en EXPLAIN y ejecución
+        assert_eq!(
+            exec.execute_sql("EXPLAIN SELECT COUNT(*) FROM users;")
+                .unwrap(),
+            ExecutionResult::Explain("FastHeaderCount(table=users)".into())
+        );
+        assert_eq!(
+            exec.execute_sql("SELECT COUNT(*) FROM users;").unwrap(),
+            ExecutionResult::QueryResult {
+                columns: vec!["COUNT(*)".into()],
+                rows: vec![vec![Value::Int(4)]],
+            }
+        );
+
+        // BETWEEN usa IndexScan automáticamente!
+        assert_eq!(
+            exec.execute_sql("EXPLAIN SELECT name FROM users WHERE age BETWEEN 22 AND 25;")
+                .unwrap(),
+            ExecutionResult::Explain(
+                "IndexScan(table=users, index=idx_u_age, range=[22, 25])".into()
+            )
+        );
+
+        // DISTINCT + IS NOT NULL
+        assert_eq!(
+            exec.execute_sql(
+                "SELECT DISTINCT age FROM users WHERE age IS NOT NULL ORDER BY age ASC;",
+            )
+            .unwrap(),
+            ExecutionResult::QueryResult {
+                columns: vec!["age".into()],
+                rows: vec![vec![Value::Int(22)], vec![Value::Int(25)]],
+            }
+        );
+
+        // IS NULL + LIKE
+        assert_eq!(
+            exec.execute_sql("SELECT name FROM users WHERE age IS NULL AND name LIKE 'Lu_ia';")
+                .unwrap(),
+            ExecutionResult::QueryResult {
+                columns: vec!["name".into()],
+                rows: vec![vec![Value::Text("Lucia".into())]],
+            }
+        );
+
+        // LEFT JOIN preserva a Mateo y Lucia con amount = NULL; HAVING filtra grupos
+        let left_res = exec
+            .execute_sql(
+                "SELECT users.name, COUNT(orders.id) FROM users LEFT JOIN orders ON users.id = orders.user_id GROUP BY users.name HAVING COUNT(orders.id) = 0 ORDER BY users.name ASC;",
+            )
+            .unwrap();
+        assert_eq!(
+            left_res,
+            ExecutionResult::QueryResult {
+                columns: vec!["users.name".into(), "COUNT(orders.id)".into()],
+                rows: vec![
+                    vec![Value::Text("Lucia".into()), Value::Int(0)],
+                    vec![Value::Text("Mateo".into()), Value::Int(0)],
+                ],
+            }
+        );
+
+        // ALTER TABLE ADD COLUMN (O(1), filas previas -> NULL)
+        exec.execute_sql("ALTER TABLE users ADD COLUMN country TEXT;")
+            .unwrap();
+        exec.execute_sql("INSERT INTO users VALUES (5, 'Sofia', 28, 'Ecuador');")
+            .unwrap();
+
+        // DROP INDEX + DROP TABLE IF EXISTS
+        exec.execute_sql("DROP INDEX idx_u_age;").unwrap();
+        exec.execute_sql("DROP INDEX IF EXISTS idx_u_age;").unwrap();
+        exec.execute_sql("DROP TABLE IF EXISTS no_existe;").unwrap();
+    }
+
+    // Reabrir y verificar que la columna añadida por ALTER TABLE persiste
+    {
+        let mut exec = Executor::open(db_file.path()).unwrap();
+        let res = exec
+            .execute_sql("SELECT name, country FROM users WHERE id = 1 OR id = 5 ORDER BY id ASC;")
+            .unwrap();
+        assert_eq!(
+            res,
+            ExecutionResult::QueryResult {
+                columns: vec!["name".into(), "country".into()],
+                rows: vec![
+                    vec![Value::Text("Carlos".into()), Value::Null],
+                    vec![Value::Text("Sofia".into()), Value::Text("Ecuador".into())],
+                ],
+            }
+        );
+    }
+}
+
+#[test]
+fn repl_output_modes_table_json_csv_and_timer() {
+    let mut repl = Repl::new();
+    let script = "\
+CREATE TABLE users (id INT, name TEXT);
+INSERT INTO users VALUES (1, 'Laura');
+.timer on
+.mode table
+SELECT * FROM users;
+.mode json
+SELECT * FROM users;
+.mode csv
+SELECT * FROM users;
+EXIT
+";
+    let mut out = Vec::new();
+    repl.run(Cursor::new(script.as_bytes()), &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+
+    assert!(text.contains("┌────┬───────┐"), "{text}");
+    assert!(text.contains("│ 1  │ Laura │"), "{text}");
+    assert!(text.contains("\"id\": 1, \"name\": \"Laura\""), "{text}");
+    assert!(text.contains("id,name\n1,Laura\n"), "{text}");
+    assert!(text.contains("Time: "), "{text}");
 }

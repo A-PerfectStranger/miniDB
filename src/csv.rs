@@ -145,7 +145,12 @@ pub fn import_csv_into_table(
     Ok(parsed_rows.len())
 }
 
-fn parse_csv_value(raw: &str, data_type: DataType, col_name: &str, line_no: usize) -> Result<Value> {
+fn parse_csv_value(
+    raw: &str,
+    data_type: DataType,
+    col_name: &str,
+    line_no: usize,
+) -> Result<Value> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NULL") {
         return Ok(Value::Null);

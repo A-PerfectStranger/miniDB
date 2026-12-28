@@ -157,7 +157,11 @@ impl SlottedPage {
         validate_record_len(record.len())?;
 
         let reusable_slot = find_tombstone_slot(buf);
-        let extra_slot_bytes = if reusable_slot.is_some() { 0 } else { SLOT_SIZE };
+        let extra_slot_bytes = if reusable_slot.is_some() {
+            0
+        } else {
+            SLOT_SIZE
+        };
         let needed = record.len() + extra_slot_bytes;
 
         if Self::contiguous_free_space(buf) < needed {
@@ -383,8 +387,14 @@ mod tests {
         let s0 = SlottedPage::insert(&mut page, b"primero").unwrap().unwrap();
         let s1 = SlottedPage::insert(&mut page, b"segundo").unwrap().unwrap();
         assert_eq!((s0, s1), (0, 1));
-        assert_eq!(SlottedPage::get(&page, s0).unwrap(), Some(b"primero".as_slice()));
-        assert_eq!(SlottedPage::get(&page, s1).unwrap(), Some(b"segundo".as_slice()));
+        assert_eq!(
+            SlottedPage::get(&page, s0).unwrap(),
+            Some(b"primero".as_slice())
+        );
+        assert_eq!(
+            SlottedPage::get(&page, s1).unwrap(),
+            Some(b"segundo".as_slice())
+        );
 
         assert!(SlottedPage::delete(&mut page, s0));
         assert!(!SlottedPage::delete(&mut page, s0));
@@ -396,7 +406,10 @@ mod tests {
         assert_eq!(reused, s0);
         assert_eq!(SlottedPage::slot_count(&page), 2);
         assert_eq!(SlottedPage::live_count(&page), 2);
-        assert_eq!(SlottedPage::get(&page, reused).unwrap(), Some(b"reusado".as_slice()));
+        assert_eq!(
+            SlottedPage::get(&page, reused).unwrap(),
+            Some(b"reusado".as_slice())
+        );
         SlottedPage::validate(&page).unwrap();
     }
 
@@ -407,7 +420,9 @@ mod tests {
 
         let chunk = vec![b'A'; 1000];
         let s0 = SlottedPage::insert(&mut page, &chunk).unwrap().unwrap();
-        let s1 = SlottedPage::insert(&mut page, b"sobreviviente").unwrap().unwrap();
+        let s1 = SlottedPage::insert(&mut page, b"sobreviviente")
+            .unwrap()
+            .unwrap();
         let s2 = SlottedPage::insert(&mut page, &chunk).unwrap().unwrap();
         let s3 = SlottedPage::insert(&mut page, &chunk).unwrap().unwrap();
 
@@ -419,7 +434,10 @@ mod tests {
         // Insertar un bloque de 2500 bytes debe disparar compactación automática y caber.
         let big = vec![b'Z'; 2500];
         let new_slot = SlottedPage::insert(&mut page, &big).unwrap().unwrap();
-        assert_eq!(SlottedPage::get(&page, new_slot).unwrap(), Some(big.as_slice()));
+        assert_eq!(
+            SlottedPage::get(&page, new_slot).unwrap(),
+            Some(big.as_slice())
+        );
         // El registro sobreviviente conserva exactamente su slot_id = 1.
         assert_eq!(
             SlottedPage::get(&page, s1).unwrap(),
@@ -433,23 +451,36 @@ mod tests {
         let mut page = [0u8; PAGE_SIZE];
         SlottedPage::init(&mut page);
 
-        let s0 = SlottedPage::insert(&mut page, &vec![b'x'; 2000]).unwrap().unwrap();
-        let s1 = SlottedPage::insert(&mut page, &vec![b'y'; 1500]).unwrap().unwrap();
+        let s0 = SlottedPage::insert(&mut page, &vec![b'x'; 2000])
+            .unwrap()
+            .unwrap();
+        let s1 = SlottedPage::insert(&mut page, &vec![b'y'; 1500])
+            .unwrap()
+            .unwrap();
 
         // Actualizar por algo más corto (in-place).
         assert!(SlottedPage::update(&mut page, s0, b"corto").unwrap());
-        assert_eq!(SlottedPage::get(&page, s0).unwrap(), Some(b"corto".as_slice()));
+        assert_eq!(
+            SlottedPage::get(&page, s0).unwrap(),
+            Some(b"corto".as_slice())
+        );
 
         // Ahora s1 puede crecer a 3000 bytes gracias a que la compactación reclama el espacio de s0.
         let grown = vec![b'G'; 3000];
         assert!(SlottedPage::update(&mut page, s1, &grown).unwrap());
         assert_eq!(SlottedPage::get(&page, s1).unwrap(), Some(grown.as_slice()));
-        assert_eq!(SlottedPage::get(&page, s0).unwrap(), Some(b"corto".as_slice()));
+        assert_eq!(
+            SlottedPage::get(&page, s0).unwrap(),
+            Some(b"corto".as_slice())
+        );
 
         // Si intentamos crecer más allá del espacio real de la página, devuelve false sin corromper nada.
         let too_big_for_remaining = vec![b'Q'; 4070];
         assert!(!SlottedPage::update(&mut page, s0, &too_big_for_remaining).unwrap());
-        assert_eq!(SlottedPage::get(&page, s0).unwrap(), Some(b"corto".as_slice()));
+        assert_eq!(
+            SlottedPage::get(&page, s0).unwrap(),
+            Some(b"corto".as_slice())
+        );
         SlottedPage::validate(&page).unwrap();
     }
 

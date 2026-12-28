@@ -1,96 +1,117 @@
-# Arquitectura de miniDB
+# miniDB Architecture
 
-`miniDB` es un motor de base de datos relacional escrito desde cero en Rust (**0 dependencias externas**, 100% biblioteca estándar `std`), construido de forma incremental en 4 fases.
+`miniDB` is a single-file, zero-dependency relational database engine written in pure Rust (`std` only). Every subsystem—from the SQL tokenizer to the 4 KiB page manager, on-disk B+ Trees, LRU buffer pool, and CRC32 Write-Ahead Log—is implemented from scratch.
 
-## Arquitectura interna
+---
+
+## High-Level Pipeline
 
 ```mermaid
 flowchart TD
-    A[Consulta SQL] --> B[Lexer]
-    B --> C[Parser]
-    C --> D[Árbol de sintaxis]
-    D --> E[Planificador]
-    E --> F[Motor de ejecución]
-    F --> G[Motor de almacenamiento]
-    G --> H[Gestor de páginas LRU]
-    G --> I[Índices B+ Tree]
-    H --> K[Write-Ahead Log + CRC32]
-    H --> J[Archivo .db en disco]
-    I --> H
+    A[SQL Query / .sql Script / Dot-Command] --> B[Lexer]
+    B --> C[Recursive Descent Parser]
+    C --> D[AST Statement]
+    D --> E[Planner & Optimizer]
+    E -->|FastHeaderCount| F[Executor]
+    E -->|SeqScan / IndexScan / HashJoin / Aggregate| F
+    F --> G[TableStore & Catalog]
+    G --> H[SlottedPage 4 KiB]
+    G --> I[On-Disk B+ Tree]
+    H --> J[Pager + LRU Buffer Pool + NO-STEAL]
+    I --> J
+    J --> K[Write-Ahead Log .wal + CRC32]
+    J --> L[Database File .db]
 ```
 
-## Mapa de módulos
+---
+
+## Binary On-Disk Layout
+
+### 1. Database Header (Page 0 — 4096 bytes)
+
+All multi-byte integers are encoded in explicit **Little-Endian**.
+
+| Offset | Size | Field | Description |
+|---|---|---|---|
+| `0..8` | 8 B | `magic` | `"MINIDB01"` file signature |
+| `8..12` | 4 B | `version` | Binary format version (`1`) |
+| `12..16` | 4 B | `page_size` | Fixed page size (`4096`) |
+| `16..20` | 4 B | `page_count` | Total pages in `.db` (including Page 0) |
+| `20..24` | 4 B | `first_data_page` | Head page of KV chain (`0` = empty) |
+| `24..28` | 4 B | `catalog_page` | Head page of SQL table catalog (`0` = empty) |
+
+### 2. Slotted Page (Page Type `1` — 4096 bytes)
+
+Variable-length rows and catalog entries are stored using a PostgreSQL/SQLite-style **Slotted Page**:
 
 ```text
-miniDB/
-├── src/
-│   ├── main.rs                 # CLI: `minidb [archivo.db]`
-│   ├── lib.rs                  # Exportación de la biblioteca `minidb`
-│   ├── error.rs                # `DbError` tipado (sin `unwrap()` en rutas de usuario)
-│   ├── repl.rs                 # Consola interactiva (KV + SQL multilínea + tablas)
-│   ├── command.rs              # Parser de comandos KV (`SET`, `GET`, `DELETE`, `EXIT`)
-│   ├── lexer.rs                # Analizador léxico SQL
-│   ├── parser.rs               # Parser de descenso recursivo y AST SQL
-│   ├── planner.rs              # Planificador lógico/físico (`SeqScan`, `IndexScan`, `HashJoin`, `Aggregate`, `EXPLAIN`)
-│   ├── executor.rs             # Motor de ejecución (filtros, ordenamiento, JOIN, agregaciones, transacciones)
-│   ├── inspect.rs              # Modo Rayos X (`.pages`, `.btree`, `.stats`)
-│   ├── csv.rs                  # Importador/exportador CSV (RFC 4180) atómico
-│   ├── storage/
-│   │   ├── mod.rs              # Fachada unificada `Database` + `MemoryStore`
-│   │   ├── pager.rs            # Páginas de 4 KiB + Buffer Pool LRU + NO-STEAL
-│   │   ├── slotted_page.rs     # Slotted Pages con ranuras, tombstones y compactación
-│   │   ├── row.rs              # Serialización binaria Little-Endian (`Row`, `Value`, `KvRecord`)
-│   │   ├── table.rs            # Catálogo persistente y almacenamiento tabular
-│   │   └── disk_kv.rs          # Almacén KV persistente en disco (Fase 2)
-│   ├── index/
-│   │   ├── mod.rs
-│   │   └── btree.rs            # B+ Tree en disco sobre páginas de 4 KiB
-│   └── transactions/
-│       ├── mod.rs
-│       └── wal.rs              # Write-Ahead Log con CRC32 propio y recuperación REDO
-├── examples/
-│   └── benchmark.rs            # Benchmarks puros en Rust (`cargo run --release --example benchmark`)
-├── tests/
-│   ├── phase1_repl.rs
-│   ├── phase2_persistence.rs
-│   ├── phase3_sql.rs
-│   ├── phase4a_index_cache_sort.rs
-│   ├── phase4b_transactions_wal.rs
-│   └── phase5_special_features.rs
-└── docs/
-    └── architecture.md
++-------------------------------------------------------------------+
+| Header (16 B): type=1 | reserved | next_page | slot_count |       |
+|                free_start | free_end | live_count                 |
++-------------------------------------------------------------------+
+| Slot Directory (4 B each: offset u16, length u16)  --> grows down |
++-------------------------------------------------------------------+
+|                        <-- FREE SPACE -->                         |
++-------------------------------------------------------------------+
+| Variable-length Row payloads (packed from end)     <-- grows up   |
++-------------------------------------------------------------------+
 ```
 
-## Hoja de ruta completada
+- **Stable `RecordId { page_id, slot_id }`**: In-place page compaction defragments dead tombstones without ever changing a live record's `slot_id`, keeping all B+ Tree pointers valid.
+- **O(1) `ALTER TABLE ADD COLUMN`**: Appends the new column to the catalog schema only; existing rows transparently pad missing trailing columns with `Value::Null` on read.
+- **O(pages) `FastHeaderCount`**: Unfiltered `SELECT COUNT(*)` sums `live_count` from page headers without deserializing any row payloads.
 
-- [x] **Fase 1 — Base de datos en memoria**: REPL interactivo con `SET`, `GET`, `DELETE` (idempotente), `EXIT`.
-- [x] **Fase 2 — Persistencia**: `Pager` de 4 KiB, *Slotted Pages* con compactación, serialización binaria Little-Endian y persistencia en archivo `.db`.
-- [x] **Fase 3 — SQL propio**: `Lexer`, `Parser` (AST), `Planner`, `CREATE TABLE`, `INSERT INTO`, `SELECT ... WHERE`, `DELETE FROM`, `DROP TABLE`, `SHOW TABLES` y catálogo persistente.
-- [x] **Fase 4 — Optimización y durabilidad**:
-  - [x] Índices B+ Tree en disco (`INT PRIMARY KEY` automático + `CREATE INDEX`) y `IndexScan` con `EXPLAIN`.
-  - [x] Caché de páginas (Buffer Pool LRU con política *write-back* y estadísticas).
-  - [x] Consultas con filtros complejos (`AND`, `OR`, `NOT`, paréntesis) y ordenamiento (`ORDER BY ... [ASC|DESC]` + `LIMIT`).
-  - [x] Transacciones (`BEGIN`, `COMMIT`, `ROLLBACK`) con política **NO-STEAL**.
-  - [x] Write-Ahead Logging (`.wal`) con checksums CRC32 IEEE 802.3.
-  - [x] Recuperación automática tras fallos (*REDO* de transacciones confirmadas y descarte de incompletas/colas truncadas).
-  - [x] Benchmarks ejecutables con `cargo run --release --example benchmark`.
-- [x] **Extras distintivos**:
-  - [x] **Modo Rayos X**: `.pages`, `.btree <tabla> <col>`, `.stats` y `.help`.
-  - [x] **SQL relacional completo**: `UPDATE ... SET ... WHERE`, `INNER JOIN` (**Hash Join** `O(N + M)`), `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` y `GROUP BY`.
-  - [x] **CSV atómico**: `.import` y `.export` compatibles con RFC 4180.
+### 3. On-Disk B+ Tree (Page Types `2` Leaf & `3` Internal)
 
-## Comandos útiles
+- **Composite `IndexKey`**: `(key: i64, page_id: u32, slot_id: u16)` (14 bytes). Including `RecordId` makes every key unique, enabling the same B+ Tree implementation to back both unique `PRIMARY KEY`s and non-unique secondary indexes (`CREATE INDEX`).
+- **Fanout per 4 KiB page**:
+  - **Leaf node**: up to **291** entries + doubly linked `prev_leaf` / `next_leaf` pointers for range scans (`BETWEEN`, `>`, `<`, `>=`, `<=`).
+  - **Internal node**: up to **226** separator keys (**227** child page pointers). A height-3 tree can address **15M+ rows** in 3 page reads.
+- **Zero-Allocation Search**: `find_leaf_page` and `search_range_limited` perform binary search directly over raw `&[u8; 4096]` page slices in the LRU buffer pool without heap allocations, with early-exit `LIMIT` pushdown.
 
-```bash
-# Abrir base de datos persistente desde la terminal
-cargo run -- database.db
+### 4. Buffer Pool LRU & NO-STEAL Transactions
 
-# Ejecutar toda la suite de pruebas
-cargo test
+- **Bounded LRU Cache**: Tracks access recency (`last_used` logical clock) and cache metrics (`hits`, `misses`, `evictions`, `dirty_evictions`). Page 0 remains pinned.
+- **NO-STEAL Policy**: While inside an explicit `BEGIN ...` transaction, dirty pages are never evicted to `.db` and `flush_all()` defers disk writes until `COMMIT`. `ROLLBACK` simply discards uncommitted dirty pages and reloads metadata from the clean snapshot.
 
-# Verificar calidad y lints estrictos
-cargo clippy --all-targets -- -D warnings
+### 5. Write-Ahead Log (`.db.wal`) & Crash Recovery
 
-# Ejecutar benchmarks de rendimiento (modo release)
-cargo run --release --example benchmark
+Every commit writes sequentially to `<database>.db.wal` before touching `.db`:
+
+```text
+WAL Header (12 B): "MWAL0001" | version u32
+Record:            type u8 | lsn u64 | tx_id u64 | payload_len u32 | payload | crc32 u32
+```
+
+- **Checksums**: Every record ends with a pure-Rust **IEEE 802.3 CRC32** checksum (`0xEDB88320`) to detect torn writes or bit flips.
+- **REDO Recovery**: On `Database::open`, `Wal::recover_into_db_file` verifies every record's CRC32, ignores any truncated/corrupt tail, replays all `PageImage`s of transactions with a valid `COMMIT` into `.db`, discards uncommitted transactions, calls `sync_data()`, and checkpoints the WAL.
+
+---
+
+## Module Map
+
+```text
+src/
+├── main.rs                 # CLI: interactive REPL & direct .sql script execution
+├── lib.rs                  # Public library crate
+├── error.rs                # Structured DbError enum
+├── repl.rs                 # Multiline REPL, dot-commands, output modes & timer
+├── command.rs              # Phase 1–2 KV command parser
+├── lexer.rs                # Hand-written SQL tokenizer
+├── parser.rs               # Recursive descent parser & AST
+├── planner.rs              # Logical/physical planner (FastCount, IndexScan, HashJoin, Aggregate)
+├── executor.rs             # Zero-clone (Cow<Value>) execution engine & .sql splitter
+├── inspect.rs              # Live X-Ray engine (.pages, .btree, .stats)
+├── csv.rs                  # RFC 4180 atomic CSV importer & exporter
+├── storage/
+│   ├── mod.rs              # Unified Database facade
+│   ├── pager.rs            # 4 KiB Pager, LRU Buffer Pool, NO-STEAL WAL flush
+│   ├── slotted_page.rs     # Slotted Page layout, tombstones & compaction
+│   ├── row.rs              # Binary Little-Endian Row / Value / KvRecord codec
+│   ├── table.rs            # Persistent catalog & table storage
+│   └── disk_kv.rs          # Standalone persistent KV store
+├── index/
+│   └── btree.rs            # Zero-alloc on-disk B+ Tree
+└── transactions/
+    └── wal.rs              # WAL writer, IEEE CRC32, and REDO crash recovery
 ```

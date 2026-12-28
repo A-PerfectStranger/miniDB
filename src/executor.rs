@@ -1,17 +1,20 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::command::Command;
 use crate::error::{DbError, Result};
-use crate::parser::{BinaryOp, Parser};
-use crate::planner::{BoundAggItem, BoundAggOp, BoundExpr, BoundOrderBy, Plan, Planner, ScanPlan};
+use crate::parser::{BinaryOp, JoinKind, Parser};
+use crate::planner::{
+    BoundAggItem, BoundAggOp, BoundExpr, BoundHavingExpr, BoundOrderBy, Plan, Planner, ScanPlan,
+};
 use crate::storage::{Database, Row, Value};
 
 /// Resultado estructurado que produce el motor al ejecutar un comando o consulta SQL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionResult {
-    /// Operación completada con éxito (`SET`, `CREATE TABLE`, `CREATE INDEX`, `INSERT`, `DROP TABLE`, `BEGIN`/`COMMIT`/`ROLLBACK`).
+    /// Operación completada con éxito (`SET`, `CREATE TABLE`, `CREATE INDEX`, `INSERT`, `DROP TABLE`, `ALTER TABLE`, `BEGIN`/`COMMIT`/`ROLLBACK`).
     Ok,
     /// Resultado de una lectura KV (`GET`): `Some(valor)` o `None` si no existe.
     Value(Option<String>),
@@ -43,28 +46,24 @@ pub struct Executor {
 }
 
 impl Executor {
-    /// Crea un ejecutor respaldado por una base de datos en memoria.
     pub fn new() -> Self {
         Self {
             db: Database::in_memory(),
         }
     }
 
-    /// Crea un ejecutor respaldado por un archivo `.db` persistente en disco.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
             db: Database::open(path)?,
         })
     }
 
-    /// Crea un ejecutor persistente con una capacidad personalizada para el Buffer Pool LRU.
     pub fn open_with_cache_capacity(path: impl AsRef<Path>, cache_capacity: usize) -> Result<Self> {
         Ok(Self {
             db: Database::open_with_cache_capacity(path, cache_capacity)?,
         })
     }
 
-    /// Ejecuta un comando KV/meta de las Fases 1–2 (`SET`, `GET`, `DELETE`, `EXIT`).
     pub fn execute(&mut self, command: Command) -> Result<ExecutionResult> {
         match command {
             Command::Set { key, value } => {
@@ -92,8 +91,7 @@ impl Executor {
         self.execute_plan(plan)
     }
 
-    /// Ejecuta un script SQL con múltiples sentencias separadas por `;` (respetando
-    /// cadenas `'...'` y comentarios `-- ...`). Se detiene ante el primer error.
+    /// Ejecuta un script SQL con múltiples sentencias separadas por `;`.
     pub fn execute_sql_script(&mut self, script: &str) -> Result<Vec<ExecutionResult>> {
         let statements = split_sql_statements(script)?;
         let mut results = Vec::with_capacity(statements.len());
@@ -112,6 +110,7 @@ impl Executor {
     /// Ejecuta un [`Plan`] ya validado por el planificador.
     pub fn execute_plan(&mut self, plan: Plan) -> Result<ExecutionResult> {
         match plan {
+            Plan::NoOp => Ok(ExecutionResult::Ok),
             Plan::CreateTable { name, columns } => {
                 self.db.create_table(name, columns)?;
                 Ok(ExecutionResult::Ok)
@@ -122,6 +121,10 @@ impl Executor {
                 column_index,
             } => {
                 self.db.create_index(name, &table_name, column_index)?;
+                Ok(ExecutionResult::Ok)
+            }
+            Plan::AlterTableAddColumn { table_name, column } => {
+                self.db.add_column(&table_name, column)?;
                 Ok(ExecutionResult::Ok)
             }
             Plan::Insert {
@@ -176,7 +179,6 @@ impl Executor {
                     }
                 }
 
-                // Verificar unicidad de PRIMARY KEY antes de aplicar cambios.
                 if let Some(pk_idx) = primary_key_col {
                     for (_, _, new_row) in &updates {
                         let pk_val = &new_row.values[pk_idx];
@@ -194,8 +196,16 @@ impl Executor {
                 }
                 Ok(ExecutionResult::RowsUpdated(count))
             }
+            Plan::FastCount { table_name, header } => {
+                let count = self.db.count_rows(&table_name)? as i64;
+                Ok(ExecutionResult::QueryResult {
+                    columns: vec![header],
+                    rows: vec![vec![Value::Int(count)]],
+                })
+            }
             Plan::Select {
                 input,
+                distinct,
                 projection,
                 order_by,
                 limit,
@@ -210,19 +220,29 @@ impl Executor {
                         )
                     });
                 }
-                if let Some(max_rows) = limit {
-                    rows.truncate(max_rows);
+
+                let columns: Vec<String> =
+                    projection.iter().map(|(_, name)| name.clone()).collect();
+                let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+                let mut seen: Option<HashSet<Vec<Value>>> =
+                    if distinct { Some(HashSet::new()) } else { None };
+
+                for row in rows {
+                    let projected: Vec<Value> = projection
+                        .iter()
+                        .map(|(idx, _)| row.values[*idx].clone())
+                        .collect();
+                    if let Some(ref mut set) = seen
+                        && !set.insert(projected.clone())
+                    {
+                        continue;
+                    }
+                    out_rows.push(projected);
+                    if limit.is_some_and(|max_rows| out_rows.len() >= max_rows) {
+                        break;
+                    }
                 }
-                let columns: Vec<String> = projection.iter().map(|(_, name)| name.clone()).collect();
-                let out_rows: Vec<Vec<Value>> = rows
-                    .into_iter()
-                    .map(|row| {
-                        projection
-                            .iter()
-                            .map(|(idx, _)| row.values[*idx].clone())
-                            .collect()
-                    })
-                    .collect();
+
                 Ok(ExecutionResult::QueryResult {
                     columns,
                     rows: out_rows,
@@ -232,11 +252,12 @@ impl Executor {
                 input,
                 group_by,
                 items,
+                having,
                 order_by,
                 limit,
             } => {
                 let rows = self.execute_scan(input)?;
-                execute_aggregate(rows, group_by, items, order_by, limit)
+                execute_aggregate(rows, group_by, items, having, order_by, limit)
             }
             Plan::Delete { table_name, filter } => {
                 let scanned = self.db.scan_table(&table_name)?;
@@ -255,6 +276,10 @@ impl Executor {
             }
             Plan::DropTable { table_name } => {
                 self.db.drop_table(&table_name)?;
+                Ok(ExecutionResult::Ok)
+            }
+            Plan::DropIndex { index_name } => {
+                self.db.drop_index(&index_name)?;
                 Ok(ExecutionResult::Ok)
             }
             Plan::ShowTables => Ok(ExecutionResult::TableList(self.db.table_names())),
@@ -281,47 +306,53 @@ impl Executor {
                 filter_rows(candidates.into_iter().map(|(_, r)| r), filter.as_ref())
             }
             ScanPlan::IndexScan {
+                table_name,
                 root_page,
                 range,
                 residual_filter,
+                index_limit,
                 ..
             } => {
-                let candidates = self.db.index_scan(root_page, range)?;
+                let candidates =
+                    self.db
+                        .index_scan_limited(&table_name, root_page, range, index_limit)?;
                 filter_rows(
                     candidates.into_iter().map(|(_, r)| r),
                     residual_filter.as_ref(),
                 )
             }
             ScanPlan::HashJoin {
+                kind,
                 left_table,
                 right_table,
                 left_key_col,
                 right_key_col,
+                right_col_count,
                 filter,
                 ..
             } => {
                 let left_rows = self.db.scan_table(&left_table)?;
                 let right_rows = self.db.scan_table(&right_table)?;
 
-                // Fase Build: construimos tabla hash sobre la tabla derecha en O(M).
                 let mut hash_table: HashMap<Value, Vec<Row>> = HashMap::new();
                 for (_, r_row) in right_rows {
                     let key = r_row.values[right_key_col].clone();
-                    // En SQL estándar, NULL nunca empata con NULL en un JOIN.
                     if matches!(key, Value::Null) {
                         continue;
                     }
                     hash_table.entry(key).or_default().push(r_row);
                 }
 
-                // Fase Probe: recorremos la tabla izquierda en O(N).
                 let mut joined = Vec::new();
                 for (_, l_row) in left_rows {
                     let key = &l_row.values[left_key_col];
-                    if matches!(key, Value::Null) {
-                        continue;
-                    }
-                    if let Some(matches) = hash_table.get(key) {
+                    let matched_right = if matches!(key, Value::Null) {
+                        None
+                    } else {
+                        hash_table.get(key)
+                    };
+
+                    if let Some(matches) = matched_right {
                         for r_row in matches {
                             let mut combined =
                                 Vec::with_capacity(l_row.values.len() + r_row.values.len());
@@ -329,6 +360,11 @@ impl Executor {
                             combined.extend(r_row.values.iter().cloned());
                             joined.push(Row::new(combined));
                         }
+                    } else if kind == JoinKind::Left {
+                        let mut combined = Vec::with_capacity(l_row.values.len() + right_col_count);
+                        combined.extend(l_row.values.iter().cloned());
+                        combined.resize(l_row.values.len() + right_col_count, Value::Null);
+                        joined.push(Row::new(combined));
                     }
                 }
 
@@ -337,35 +373,35 @@ impl Executor {
         }
     }
 
-    /// Expone acceso de solo lectura a la base de datos subyacente.
     pub fn database(&self) -> &Database {
         &self.db
     }
 
-    /// Expone acceso mutable a la base de datos subyacente (útil para Modo Rayos X, CSV y pruebas).
     pub fn database_mut(&mut self) -> &mut Database {
         &mut self.db
     }
 }
 
 fn filter_rows(rows: impl Iterator<Item = Row>, filter: Option<&BoundExpr>) -> Result<Vec<Row>> {
-    let mut out = Vec::new();
-    for row in rows {
-        let passes = match filter {
-            Some(expr) => eval_predicate(expr, &row)?,
-            None => true,
-        };
-        if passes {
-            out.push(row);
+    match filter {
+        None => Ok(rows.collect()),
+        Some(expr) => {
+            let mut out = Vec::new();
+            for row in rows {
+                if eval_predicate(expr, &row)? {
+                    out.push(row);
+                }
+            }
+            Ok(out)
         }
     }
-    Ok(out)
 }
 
 fn execute_aggregate(
     rows: Vec<Row>,
     group_by: Option<(usize, String)>,
     items: Vec<BoundAggItem>,
+    having: Option<BoundHavingExpr>,
     order_by: Option<BoundOrderBy>,
     limit: Option<usize>,
 ) -> Result<ExecutionResult> {
@@ -378,11 +414,9 @@ fn execute_aggregate(
         })
         .collect();
 
-    // Agrupar filas preservando el orden de aparición determinístico.
     let mut groups: Vec<(Value, Vec<Row>)> = Vec::new();
     match group_by {
         None => {
-            // Sin GROUP BY siempre se produce exactamente 1 fila resumen (ej. COUNT(*) = 0 si vacía).
             groups.push((Value::Null, rows));
         }
         Some((gb_idx, _)) => {
@@ -402,6 +436,11 @@ fn execute_aggregate(
 
     let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
     for (group_key, group_rows) in groups {
+        if let Some(ref having_expr) = having
+            && !eval_having_predicate(having_expr, &group_key, &group_rows)?
+        {
+            continue;
+        }
         let mut projected = Vec::with_capacity(items.len());
         for item in &items {
             let val = match item {
@@ -426,6 +465,56 @@ fn execute_aggregate(
         columns,
         rows: out_rows,
     })
+}
+
+fn eval_having_predicate(expr: &BoundHavingExpr, group_key: &Value, rows: &[Row]) -> Result<bool> {
+    match eval_having_expr(expr, group_key, rows)? {
+        Value::Bool(b) => Ok(b),
+        Value::Null => Ok(false),
+        other => Err(DbError::ExecutionError(format!(
+            "la cláusula HAVING debe evaluar a un booleano, no a {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn eval_having_expr(expr: &BoundHavingExpr, group_key: &Value, rows: &[Row]) -> Result<Value> {
+    match expr {
+        BoundHavingExpr::GroupKey => Ok(group_key.clone()),
+        BoundHavingExpr::Aggregate(op) => Ok(compute_agg(op, rows)),
+        BoundHavingExpr::Literal(val) => Ok(val.clone()),
+        BoundHavingExpr::IsNull { expr, negated } => {
+            let is_null = matches!(eval_having_expr(expr, group_key, rows)?, Value::Null);
+            Ok(Value::Bool(if *negated { !is_null } else { is_null }))
+        }
+        BoundHavingExpr::UnaryNot(inner) => match eval_having_expr(inner, group_key, rows)? {
+            Value::Bool(b) => Ok(Value::Bool(!b)),
+            Value::Null => Ok(Value::Null),
+            other => Err(DbError::ExecutionError(format!(
+                "el operador NOT requiere un booleano, se recibió {}",
+                other.type_name()
+            ))),
+        },
+        BoundHavingExpr::Binary { left, op, right } => match op {
+            BinaryOp::And => {
+                if !eval_having_predicate(left, group_key, rows)? {
+                    return Ok(Value::Bool(false));
+                }
+                Ok(Value::Bool(eval_having_predicate(right, group_key, rows)?))
+            }
+            BinaryOp::Or => {
+                if eval_having_predicate(left, group_key, rows)? {
+                    return Ok(Value::Bool(true));
+                }
+                Ok(Value::Bool(eval_having_predicate(right, group_key, rows)?))
+            }
+            _ => {
+                let lval = eval_having_expr(left, group_key, rows)?;
+                let rval = eval_having_expr(right, group_key, rows)?;
+                compare_values(&lval, *op, &rval)
+            }
+        },
+    }
 }
 
 fn compute_agg(op: &BoundAggOp, rows: &[Row]) -> Value {
@@ -493,7 +582,6 @@ fn compute_agg(op: &BoundAggOp, rows: &[Row]) -> Value {
     }
 }
 
-/// Compara dos valores para `ORDER BY` ubicando `NULL` consistentemente al final (`NULLS LAST`).
 fn compare_for_sort(a: &Value, b: &Value, ascending: bool) -> Ordering {
     match (a, b) {
         (Value::Null, Value::Null) => Ordering::Equal,
@@ -531,9 +619,10 @@ fn compare_for_sort(a: &Value, b: &Value, ascending: bool) -> Ordering {
     }
 }
 
+#[inline]
 fn eval_predicate(expr: &BoundExpr, row: &Row) -> Result<bool> {
-    match eval_expr(expr, row)? {
-        Value::Bool(b) => Ok(b),
+    match eval_expr(expr, row)?.as_ref() {
+        Value::Bool(b) => Ok(*b),
         Value::Null => Ok(false),
         other => Err(DbError::ExecutionError(format!(
             "la cláusula WHERE debe evaluar a un booleano, no a {}",
@@ -542,13 +631,23 @@ fn eval_predicate(expr: &BoundExpr, row: &Row) -> Result<bool> {
     }
 }
 
-fn eval_expr(expr: &BoundExpr, row: &Row) -> Result<Value> {
+/// Evaluador de expresiones **zero-clone** usando `Cow<'a, Value>` para no clonar
+/// cadenas `TEXT` durante el escaneo de miles de filas.
+fn eval_expr<'a>(expr: &'a BoundExpr, row: &'a Row) -> Result<Cow<'a, Value>> {
     match expr {
-        BoundExpr::Column(idx) => Ok(row.values[*idx].clone()),
-        BoundExpr::Literal(val) => Ok(val.clone()),
-        BoundExpr::UnaryNot(inner) => match eval_expr(inner, row)? {
-            Value::Bool(b) => Ok(Value::Bool(!b)),
-            Value::Null => Ok(Value::Null),
+        BoundExpr::Column(idx) => Ok(Cow::Borrowed(&row.values[*idx])),
+        BoundExpr::Literal(val) => Ok(Cow::Borrowed(val)),
+        BoundExpr::IsNull { expr, negated } => {
+            let is_null = matches!(eval_expr(expr, row)?.as_ref(), Value::Null);
+            Ok(Cow::Owned(Value::Bool(if *negated {
+                !is_null
+            } else {
+                is_null
+            })))
+        }
+        BoundExpr::UnaryNot(inner) => match eval_expr(inner, row)?.as_ref() {
+            Value::Bool(b) => Ok(Cow::Owned(Value::Bool(!*b))),
+            Value::Null => Ok(Cow::Owned(Value::Null)),
             other => Err(DbError::ExecutionError(format!(
                 "el operador NOT requiere un booleano, se recibió {}",
                 other.type_name()
@@ -556,23 +655,25 @@ fn eval_expr(expr: &BoundExpr, row: &Row) -> Result<Value> {
         },
         BoundExpr::Binary { left, op, right } => match op {
             BinaryOp::And => {
-                let lhs = eval_predicate(left, row)?;
-                if !lhs {
-                    return Ok(Value::Bool(false));
+                if !eval_predicate(left, row)? {
+                    return Ok(Cow::Owned(Value::Bool(false)));
                 }
-                Ok(Value::Bool(eval_predicate(right, row)?))
+                Ok(Cow::Owned(Value::Bool(eval_predicate(right, row)?)))
             }
             BinaryOp::Or => {
-                let lhs = eval_predicate(left, row)?;
-                if lhs {
-                    return Ok(Value::Bool(true));
+                if eval_predicate(left, row)? {
+                    return Ok(Cow::Owned(Value::Bool(true)));
                 }
-                Ok(Value::Bool(eval_predicate(right, row)?))
+                Ok(Cow::Owned(Value::Bool(eval_predicate(right, row)?)))
             }
             _ => {
                 let lval = eval_expr(left, row)?;
                 let rval = eval_expr(right, row)?;
-                compare_values(&lval, *op, &rval)
+                Ok(Cow::Owned(compare_values(
+                    lval.as_ref(),
+                    *op,
+                    rval.as_ref(),
+                )?))
             }
         },
     }
@@ -583,9 +684,24 @@ fn compare_values(left: &Value, op: BinaryOp, right: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
 
+    if op == BinaryOp::Like {
+        return match (left, right) {
+            (Value::Text(text), Value::Text(pattern)) => {
+                Ok(Value::Bool(sql_like_match(text, pattern)))
+            }
+            _ => Err(DbError::ExecutionError(format!(
+                "LIKE requiere dos cadenas TEXT, se recibió {} y {}",
+                left.type_name(),
+                right.type_name()
+            ))),
+        };
+    }
+
     let ordering = match (left, right) {
         (Value::Int(a), Value::Int(b)) => a.cmp(b),
         (Value::Float(a), Value::Float(b)) => a.total_cmp(b),
+        (Value::Int(a), Value::Float(b)) => (*a as f64).total_cmp(b),
+        (Value::Float(a), Value::Int(b)) => a.total_cmp(&(*b as f64)),
         (Value::Text(a), Value::Text(b)) => a.cmp(b),
         (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
         _ => {
@@ -604,9 +720,40 @@ fn compare_values(left: &Value, op: BinaryOp, right: &Value) -> Result<Value> {
         BinaryOp::LtEq => ordering != Ordering::Greater,
         BinaryOp::Gt => ordering == Ordering::Greater,
         BinaryOp::GtEq => ordering != Ordering::Less,
-        BinaryOp::And | BinaryOp::Or => unreachable!(),
+        BinaryOp::Like | BinaryOp::And | BinaryOp::Or => unreachable!(),
     };
     Ok(Value::Bool(matched))
+}
+
+/// Coincidencia SQL `LIKE` (`%` = 0 o más caracteres, `_` = exactamente 1 carácter)
+/// en tiempo `O(N * M)` sin backtracking exponencial.
+fn sql_like_match(text: &str, pattern: &str) -> bool {
+    let t: Vec<char> = text.chars().collect();
+    let p: Vec<char> = pattern.chars().collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
+            ti += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == '%' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '%' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// Divide un script `.sql` en sentencias individuales separadas por `;`,
@@ -638,7 +785,6 @@ pub fn split_sql_statements(script: &str) -> Result<Vec<String>> {
             continue;
         }
 
-        // Saltar comentarios SQL `-- ... \n`
         if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -695,7 +841,10 @@ mod tests {
     fn executes_full_crud_lifecycle() {
         let mut executor = Executor::new();
 
-        assert_eq!(executor.execute(Command::Empty).unwrap(), ExecutionResult::NoOp);
+        assert_eq!(
+            executor.execute(Command::Empty).unwrap(),
+            ExecutionResult::NoOp
+        );
         assert_eq!(
             executor
                 .execute(Command::Set {
@@ -737,7 +886,10 @@ mod tests {
                 .unwrap(),
             ExecutionResult::Value(None)
         );
-        assert_eq!(executor.execute(Command::Exit).unwrap(), ExecutionResult::Exit);
+        assert_eq!(
+            executor.execute(Command::Exit).unwrap(),
+            ExecutionResult::Exit
+        );
     }
 
     #[test]

@@ -121,9 +121,8 @@ fn large_indexed_table_with_small_lru_buffer_pool_evictions() {
         for i in 1..=450i64 {
             let age = 18 + (i % 40);
             let active = if i % 2 == 0 { "TRUE" } else { "FALSE" };
-            let sql = format!(
-                "INSERT INTO accounts VALUES ({i}, 'usuario_{i:04}', {age}, {active});"
-            );
+            let sql =
+                format!("INSERT INTO accounts VALUES ({i}, 'usuario_{i:04}', {age}, {active});");
             exec.execute_sql(&sql).unwrap();
         }
 

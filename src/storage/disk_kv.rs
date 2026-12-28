@@ -211,12 +211,11 @@ impl DiskKvStore {
         self.page_chain.push(new_page_id);
 
         let new_page = self.pager.read_page_mut(new_page_id)?;
-        let slot_id = SlottedPage::insert(new_page.data_mut(), encoded)?.ok_or(
-            DbError::RecordTooLarge {
+        let slot_id =
+            SlottedPage::insert(new_page.data_mut(), encoded)?.ok_or(DbError::RecordTooLarge {
                 size: encoded.len(),
                 max: MAX_RECORD_SIZE,
-            },
-        )?;
+            })?;
 
         Ok(RecordId {
             page_id: new_page_id,

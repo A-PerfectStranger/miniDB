@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use crate::error::{DbError, Result};
 use crate::index::KeyRange;
 use crate::parser::{
-    AggFunc, BinaryOp, ColumnRef, DataType, Expr, JoinClause, Literal, OrderByClause, SelectItem,
-    Statement,
+    AggFunc, BinaryOp, ColumnDef, ColumnRef, DataType, Expr, JoinKind, Literal, SelectItem,
+    SelectStmt, Statement,
 };
 use crate::storage::{ColumnSchema, PageId, Row, TableSchema, TableStore, Value};
 
@@ -13,11 +13,33 @@ use crate::storage::{ColumnSchema, PageId, Row, TableSchema, TableStore, Value};
 pub enum BoundExpr {
     Column(usize),
     Literal(Value),
+    IsNull {
+        expr: Box<BoundExpr>,
+        negated: bool,
+    },
     UnaryNot(Box<BoundExpr>),
     Binary {
         left: Box<BoundExpr>,
         op: BinaryOp,
         right: Box<BoundExpr>,
+    },
+}
+
+/// Expresión `HAVING` evaluable sobre cada grupo agregado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundHavingExpr {
+    GroupKey,
+    Aggregate(BoundAggOp),
+    Literal(Value),
+    IsNull {
+        expr: Box<BoundHavingExpr>,
+        negated: bool,
+    },
+    UnaryNot(Box<BoundHavingExpr>),
+    Binary {
+        left: Box<BoundHavingExpr>,
+        op: BinaryOp,
+        right: Box<BoundHavingExpr>,
     },
 }
 
@@ -60,15 +82,20 @@ pub enum ScanPlan {
         table_name: String,
         index_name: String,
         root_page: PageId,
+        indexed_col: usize,
         range: KeyRange,
         residual_filter: Option<BoundExpr>,
+        /// Corte temprano en el B+ Tree cuando no hay `residual_filter` ni `ORDER BY` contrario.
+        index_limit: Option<usize>,
     },
-    /// Hash Join `O(N + M)` entre dos tablas sobre `left_col = right_col`.
+    /// Hash Join `O(N + M)` (`INNER` o `LEFT OUTER`) entre dos tablas sobre `left_col = right_col`.
     HashJoin {
+        kind: JoinKind,
         left_table: String,
         right_table: String,
         left_key_col: usize,
         right_key_col: usize,
+        right_col_count: usize,
         left_col_name: String,
         right_col_name: String,
         filter: Option<BoundExpr>,
@@ -104,6 +131,7 @@ impl ScanPlan {
                 format!("IndexScan(table={table_name}, index={index_name}, range={lo}, {hi})")
             }
             ScanPlan::HashJoin {
+                kind,
                 left_table,
                 right_table,
                 left_col_name,
@@ -111,8 +139,12 @@ impl ScanPlan {
                 filter,
                 ..
             } => {
+                let kind_str = match kind {
+                    JoinKind::Inner => "JOIN",
+                    JoinKind::Left => "LEFT JOIN",
+                };
                 let base = format!(
-                    "HashJoin({left_table} JOIN {right_table} ON {left_col_name} = {right_col_name})"
+                    "HashJoin({left_table} {kind_str} {right_table} ON {left_col_name} = {right_col_name})"
                 );
                 if filter.is_some() {
                     format!("{base} -> Filter")
@@ -127,6 +159,7 @@ impl ScanPlan {
 /// Plan lógico/físico de ejecución validado semánticamente contra el catálogo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
+    NoOp,
     CreateTable {
         name: String,
         columns: Vec<ColumnSchema>,
@@ -135,6 +168,10 @@ pub enum Plan {
         name: String,
         table_name: String,
         column_index: usize,
+    },
+    AlterTableAddColumn {
+        table_name: String,
+        column: ColumnSchema,
     },
     Insert {
         table_name: String,
@@ -148,8 +185,14 @@ pub enum Plan {
         filter: Option<BoundExpr>,
         primary_key_col: Option<usize>,
     },
+    /// Ruta ultra-rápida O(páginas) para `SELECT COUNT(*) FROM tabla;` sin filtro ni JOIN.
+    FastCount {
+        table_name: String,
+        header: String,
+    },
     Select {
         input: ScanPlan,
+        distinct: bool,
         projection: Vec<(usize, String)>,
         order_by: Option<BoundOrderBy>,
         limit: Option<usize>,
@@ -158,6 +201,7 @@ pub enum Plan {
         input: ScanPlan,
         group_by: Option<(usize, String)>,
         items: Vec<BoundAggItem>,
+        having: Option<BoundHavingExpr>,
         order_by: Option<BoundOrderBy>,
         limit: Option<usize>,
     },
@@ -167,6 +211,9 @@ pub enum Plan {
     },
     DropTable {
         table_name: String,
+    },
+    DropIndex {
+        index_name: String,
     },
     ShowTables,
     Begin,
@@ -179,13 +226,21 @@ impl Plan {
     /// Produce una descripción legible del plan de ejecución para `EXPLAIN`.
     pub fn describe(&self) -> String {
         match self {
+            Plan::NoOp => "NoOp".into(),
+            Plan::FastCount { table_name, .. } => {
+                format!("FastHeaderCount(table={table_name})")
+            }
             Plan::Select {
                 input,
+                distinct,
                 order_by,
                 limit,
                 ..
             } => {
                 let mut parts = vec![input.describe()];
+                if *distinct {
+                    parts.push("Distinct".into());
+                }
                 if let Some(ord) = order_by {
                     let dir = if ord.ascending { "ASC" } else { "DESC" };
                     parts.push(format!("Sort({} {dir})", ord.column_name));
@@ -198,6 +253,7 @@ impl Plan {
             Plan::Aggregate {
                 input,
                 group_by,
+                having,
                 order_by,
                 limit,
                 ..
@@ -206,6 +262,9 @@ impl Plan {
                 match group_by {
                     Some((_, name)) => parts.push(format!("HashAggregate(group_by={name})")),
                     None => parts.push("Aggregate".into()),
+                }
+                if having.is_some() {
+                    parts.push("Having".into());
                 }
                 if let Some(ord) = order_by {
                     let dir = if ord.ascending { "ASC" } else { "DESC" };
@@ -223,7 +282,11 @@ impl Plan {
             Plan::CreateIndex {
                 name, table_name, ..
             } => format!("CreateIndex({name} ON {table_name})"),
+            Plan::AlterTableAddColumn { table_name, column } => {
+                format!("AlterTableAddColumn({table_name} + {})", column.name)
+            }
             Plan::DropTable { table_name } => format!("DropTable({table_name})"),
+            Plan::DropIndex { index_name } => format!("DropIndex({index_name})"),
             Plan::ShowTables => "ShowTables".into(),
             Plan::Begin => "BeginTransaction".into(),
             Plan::Commit => "CommitTransaction".into(),
@@ -242,7 +305,11 @@ struct QuerySchema<'a> {
 impl<'a> QuerySchema<'a> {
     fn from_single(table: &'a TableSchema) -> Self {
         Self {
-            columns: table.columns.iter().map(|c| (table.name.as_str(), c)).collect(),
+            columns: table
+                .columns
+                .iter()
+                .map(|c| (table.name.as_str(), c))
+                .collect(),
             is_join: false,
         }
     }
@@ -264,7 +331,8 @@ impl<'a> QuerySchema<'a> {
     fn resolve(&self, col_ref: &ColumnRef) -> Result<(usize, String, &'a ColumnSchema)> {
         if let Some(ref tbl) = col_ref.table {
             for (idx, &(t_name, col)) in self.columns.iter().enumerate() {
-                if t_name.eq_ignore_ascii_case(tbl) && col.name.eq_ignore_ascii_case(&col_ref.column)
+                if t_name.eq_ignore_ascii_case(tbl)
+                    && col.name.eq_ignore_ascii_case(&col_ref.column)
                 {
                     let header = if self.is_join {
                         format!("{t_name}.{}", col.name)
@@ -321,14 +389,20 @@ pub struct Planner;
 impl Planner {
     pub fn plan(stmt: Statement, catalog: &TableStore) -> Result<Plan> {
         match stmt {
-            Statement::CreateTable { name, columns } => {
-                Self::plan_create_table(name, columns, catalog)
-            }
+            Statement::CreateTable {
+                name,
+                if_not_exists,
+                columns,
+            } => Self::plan_create_table(name, if_not_exists, columns, catalog),
             Statement::CreateIndex {
                 name,
+                if_not_exists,
                 table,
                 column,
-            } => Self::plan_create_index(name, table, column, catalog),
+            } => Self::plan_create_index(name, if_not_exists, table, column, catalog),
+            Statement::AlterTableAddColumn { table, column } => {
+                Self::plan_alter_add_column(table, column, catalog)
+            }
             Statement::Insert {
                 table,
                 columns,
@@ -339,22 +413,27 @@ impl Planner {
                 assignments,
                 filter,
             } => Self::plan_update(table, assignments, filter, catalog),
-            Statement::Select(sel) => Self::plan_select(
-                sel.items,
-                sel.table,
-                sel.join,
-                sel.filter,
-                sel.group_by,
-                sel.order_by,
-                sel.limit,
-                catalog,
-            ),
+            Statement::Select(sel) => Self::plan_select(*sel, catalog),
             Statement::Delete { table, filter } => Self::plan_delete(table, filter, catalog),
-            Statement::DropTable { name } => {
-                let schema = require_table(catalog, &name)?;
-                Ok(Plan::DropTable {
+            Statement::DropTable { name, if_exists } => match catalog.get_schema(&name) {
+                Some(schema) => Ok(Plan::DropTable {
                     table_name: schema.name.clone(),
-                })
+                }),
+                None if if_exists => Ok(Plan::NoOp),
+                None => Err(DbError::ExecutionError(format!(
+                    "la tabla '{name}' no existe"
+                ))),
+            },
+            Statement::DropIndex { name, if_exists } => {
+                if catalog.has_index_named(&name) {
+                    Ok(Plan::DropIndex { index_name: name })
+                } else if if_exists {
+                    Ok(Plan::NoOp)
+                } else {
+                    Err(DbError::ExecutionError(format!(
+                        "el índice '{name}' no existe"
+                    )))
+                }
             }
             Statement::ShowTables => Ok(Plan::ShowTables),
             Statement::Begin => Ok(Plan::Begin),
@@ -369,10 +448,14 @@ impl Planner {
 
     fn plan_create_table(
         name: String,
-        columns: Vec<crate::parser::ColumnDef>,
+        if_not_exists: bool,
+        columns: Vec<ColumnDef>,
         catalog: &TableStore,
     ) -> Result<Plan> {
         if catalog.get_schema(&name).is_some() {
+            if if_not_exists {
+                return Ok(Plan::NoOp);
+            }
             return Err(DbError::ExecutionError(format!(
                 "la tabla '{name}' ya existe"
             )));
@@ -414,11 +497,15 @@ impl Planner {
 
     fn plan_create_index(
         name: String,
+        if_not_exists: bool,
         table: String,
         column: String,
         catalog: &TableStore,
     ) -> Result<Plan> {
         if catalog.has_index_named(&name) {
+            if if_not_exists {
+                return Ok(Plan::NoOp);
+            }
             return Err(DbError::ExecutionError(format!(
                 "el índice '{name}' ya existe"
             )));
@@ -437,6 +524,9 @@ impl Planner {
             )));
         }
         if schema.find_index_for_column(col_idx).is_some() {
+            if if_not_exists {
+                return Ok(Plan::NoOp);
+            }
             return Err(DbError::ExecutionError(format!(
                 "la columna '{}' de la tabla '{}' ya está indexada",
                 col_schema.name, schema.name
@@ -447,6 +537,29 @@ impl Planner {
             name,
             table_name: schema.name.clone(),
             column_index: col_idx,
+        })
+    }
+
+    fn plan_alter_add_column(
+        table: String,
+        column: ColumnDef,
+        catalog: &TableStore,
+    ) -> Result<Plan> {
+        let schema = require_table(catalog, &table)?;
+        if schema.find_column(&column.name).is_some() {
+            return Err(DbError::ExecutionError(format!(
+                "la columna '{}' ya existe en la tabla '{}'",
+                column.name, schema.name
+            )));
+        }
+        if column.primary_key {
+            return Err(DbError::ExecutionError(
+                "ALTER TABLE ADD COLUMN no permite añadir PRIMARY KEY".into(),
+            ));
+        }
+        Ok(Plan::AlterTableAddColumn {
+            table_name: schema.name.clone(),
+            column: ColumnSchema::from(column),
         })
     }
 
@@ -503,7 +616,8 @@ impl Planner {
 
         let mut primary_key_col = None;
         let mut primary_key_index_root = None;
-        for (idx, (val, col_schema)) in ordered_values.iter().zip(schema.columns.iter()).enumerate() {
+        for (idx, (val, col_schema)) in ordered_values.iter().zip(schema.columns.iter()).enumerate()
+        {
             if !val.matches_type(col_schema.data_type) {
                 return Err(DbError::ExecutionError(format!(
                     "tipo incompatible para la columna '{}': se esperaba {:?}, se recibió {}",
@@ -587,32 +701,51 @@ impl Planner {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn plan_select(
-        items: Vec<SelectItem>,
-        table: String,
-        join: Option<JoinClause>,
-        filter: Option<Expr>,
-        group_by: Option<ColumnRef>,
-        order_by: Option<OrderByClause>,
-        limit: Option<usize>,
-        catalog: &TableStore,
-    ) -> Result<Plan> {
+    fn plan_select(sel: SelectStmt, catalog: &TableStore) -> Result<Plan> {
+        let SelectStmt {
+            distinct,
+            items,
+            table,
+            join,
+            filter,
+            group_by,
+            having,
+            order_by,
+            limit,
+        } = sel;
+
         let left_schema = require_table(catalog, &table)?;
 
-        let (qschema, scan_plan) = match join {
+        // Ruta ultra-rápida O(páginas): `SELECT COUNT(*) FROM tabla;` sin filtro, JOIN ni HAVING.
+        if join.is_none()
+            && filter.is_none()
+            && group_by.is_none()
+            && having.is_none()
+            && items.len() == 1
+            && matches!(items[0], SelectItem::Aggregate(AggFunc::CountStar))
+        {
+            return Ok(Plan::FastCount {
+                table_name: left_schema.name.clone(),
+                header: "COUNT(*)".into(),
+            });
+        }
+
+        let (qschema, mut scan_plan) = match join {
             None => {
                 let qschema = QuerySchema::from_single(left_schema);
                 let bound_filter = filter.map(|e| bind_expr(e, &qschema)).transpose()?;
                 let scan = if let Some(ref expr) = bound_filter
-                    && let Some((idx_schema, range)) = choose_best_index(left_schema, expr)
+                    && let Some((idx_schema, range, exact_match)) =
+                        choose_best_index(left_schema, expr)
                 {
                     ScanPlan::IndexScan {
                         table_name: left_schema.name.clone(),
                         index_name: idx_schema.name.clone(),
                         root_page: idx_schema.root_page,
+                        indexed_col: idx_schema.column_index,
                         range,
-                        residual_filter: bound_filter,
+                        residual_filter: if exact_match { None } else { bound_filter },
+                        index_limit: None,
                     }
                 } else {
                     ScanPlan::SeqScan {
@@ -649,10 +782,12 @@ impl Planner {
 
                 let bound_filter = filter.map(|e| bind_expr(e, &qschema)).transpose()?;
                 let scan = ScanPlan::HashJoin {
+                    kind: join_clause.kind,
                     left_table: left_schema.name.clone(),
                     right_table: right_schema.name.clone(),
                     left_key_col,
                     right_key_col,
+                    right_col_count: right_schema.columns.len(),
                     left_col_name,
                     right_col_name,
                     filter: bound_filter,
@@ -664,7 +799,8 @@ impl Planner {
         let has_aggregate = items
             .iter()
             .any(|item| matches!(item, SelectItem::Aggregate(_)))
-            || group_by.is_some();
+            || group_by.is_some()
+            || having.is_some();
 
         if has_aggregate {
             let bound_group_by = match group_by {
@@ -708,7 +844,12 @@ impl Planner {
                 }
             }
 
-            // En consultas agregadas, `ORDER BY` se resuelve contra las columnas proyectadas.
+            let bound_having = having
+                .map(|expr| {
+                    bind_having_expr(expr, &qschema, bound_group_by.as_ref().map(|(i, _)| *i))
+                })
+                .transpose()?;
+
             let bound_order_by = match order_by {
                 Some(ord) => {
                     let target = qschema.resolve(&ord.column)?;
@@ -739,6 +880,7 @@ impl Planner {
                 input: scan_plan,
                 group_by: bound_group_by,
                 items: agg_items,
+                having: bound_having,
                 order_by: bound_order_by,
                 limit,
             });
@@ -778,8 +920,30 @@ impl Planner {
             None => None,
         };
 
+        // Optimización de corte temprano en B+ Tree: si `IndexScan` no tiene `residual_filter`
+        // ni `DISTINCT` y el `ORDER BY` coincide con el orden ascendente natural del índice (o no hay `ORDER BY`),
+        // empujamos el `LIMIT` directo al recorrido del B+ Tree!
+        if !distinct
+            && let Some(lim) = limit
+            && let ScanPlan::IndexScan {
+                indexed_col,
+                residual_filter: None,
+                ref mut index_limit,
+                ..
+            } = scan_plan
+        {
+            let order_compatible = match &bound_order_by {
+                None => true,
+                Some(ord) => ord.column_index == indexed_col && ord.ascending,
+            };
+            if order_compatible {
+                *index_limit = Some(lim);
+            }
+        }
+
         Ok(Plan::Select {
             input: scan_plan,
+            distinct,
             projection,
             order_by: bound_order_by,
             limit,
@@ -794,6 +958,41 @@ impl Planner {
             table_name: schema.name.clone(),
             filter: bound_filter,
         })
+    }
+}
+
+fn bind_having_expr(
+    expr: Expr,
+    qschema: &QuerySchema<'_>,
+    group_by_col: Option<usize>,
+) -> Result<BoundHavingExpr> {
+    match expr {
+        Expr::Aggregate(agg) => Ok(BoundHavingExpr::Aggregate(bind_aggregate(agg, qschema)?)),
+        Expr::Literal(lit) => Ok(BoundHavingExpr::Literal(literal_to_value(lit))),
+        Expr::Column(col_ref) => {
+            let (idx, header, _) = qschema.resolve(&col_ref)?;
+            if group_by_col == Some(idx) {
+                Ok(BoundHavingExpr::GroupKey)
+            } else {
+                Err(DbError::ExecutionError(format!(
+                    "en HAVING la columna '{header}' debe ser la columna de GROUP BY o estar dentro de una función agregada"
+                )))
+            }
+        }
+        Expr::IsNull { expr, negated } => Ok(BoundHavingExpr::IsNull {
+            expr: Box::new(bind_having_expr(*expr, qschema, group_by_col)?),
+            negated,
+        }),
+        Expr::UnaryNot(inner) => Ok(BoundHavingExpr::UnaryNot(Box::new(bind_having_expr(
+            *inner,
+            qschema,
+            group_by_col,
+        )?))),
+        Expr::Binary { left, op, right } => Ok(BoundHavingExpr::Binary {
+            left: Box::new(bind_having_expr(*left, qschema, group_by_col)?),
+            op,
+            right: Box::new(bind_having_expr(*right, qschema, group_by_col)?),
+        }),
     }
 }
 
@@ -835,10 +1034,11 @@ fn bind_aggregate(agg: AggFunc, qschema: &QuerySchema<'_>) -> Result<BoundAggOp>
     }
 }
 
+/// Devuelve `(índice, rango, filtro_totalmente_cubierto_por_el_índice)`.
 fn choose_best_index<'a>(
     schema: &'a TableSchema,
     filter: &BoundExpr,
-) -> Option<(&'a crate::storage::IndexSchema, KeyRange)> {
+) -> Option<(&'a crate::storage::IndexSchema, KeyRange, bool)> {
     if schema.indexes.is_empty() {
         return None;
     }
@@ -846,23 +1046,27 @@ fn choose_best_index<'a>(
     let mut conjuncts = Vec::new();
     collect_and_conjuncts(filter, &mut conjuncts);
 
-    let mut bounds_by_col: HashMap<usize, KeyRange> = HashMap::new();
-    for expr in conjuncts {
+    let mut bounds_by_col: HashMap<usize, (KeyRange, usize)> = HashMap::new();
+    for expr in &conjuncts {
         let Some((col_idx, op, val)) = extract_int_comparison(expr) else {
             continue;
         };
         if schema.find_index_for_column(col_idx).is_none() {
             continue;
         }
-        let range = bounds_by_col.entry(col_idx).or_insert(KeyRange {
-            min: None,
-            max: None,
-        });
-        tighten_range(range, op, val);
+        let entry = bounds_by_col.entry(col_idx).or_insert((
+            KeyRange {
+                min: None,
+                max: None,
+            },
+            0,
+        ));
+        tighten_range(&mut entry.0, op, val);
+        entry.1 += 1;
     }
 
-    let mut best: Option<(&crate::storage::IndexSchema, KeyRange, u8)> = None;
-    for (col_idx, range) in bounds_by_col {
+    let mut best: Option<(&crate::storage::IndexSchema, KeyRange, usize, u8)> = None;
+    for (col_idx, (range, covered_conjuncts)) in bounds_by_col {
         if range.min.is_none() && range.max.is_none() {
             continue;
         }
@@ -872,12 +1076,12 @@ fn choose_best_index<'a>(
             (Some(_), Some(_)) => 2,
             _ => 1,
         };
-        if best.is_none_or(|(_, _, best_prio)| priority > best_prio) {
-            best = Some((idx_schema, range, priority));
+        if best.is_none_or(|(_, _, _, best_prio)| priority > best_prio) {
+            best = Some((idx_schema, range, covered_conjuncts, priority));
         }
     }
 
-    best.map(|(idx, range, _)| (idx, range))
+    best.map(|(idx, range, covered, _)| (idx, range, covered == conjuncts.len()))
 }
 
 fn collect_and_conjuncts<'a>(expr: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {
@@ -984,6 +1188,13 @@ fn bind_expr(expr: Expr, qschema: &QuerySchema<'_>) -> Result<BoundExpr> {
             Ok(BoundExpr::Column(idx))
         }
         Expr::Literal(lit) => Ok(BoundExpr::Literal(literal_to_value(lit))),
+        Expr::Aggregate(agg) => Err(DbError::ExecutionError(format!(
+            "la función agregada '{agg}' no se puede usar en WHERE (usa HAVING)"
+        ))),
+        Expr::IsNull { expr, negated } => Ok(BoundExpr::IsNull {
+            expr: Box::new(bind_expr(*expr, qschema)?),
+            negated,
+        }),
         Expr::UnaryNot(inner) => Ok(BoundExpr::UnaryNot(Box::new(bind_expr(*inner, qschema)?))),
         Expr::Binary { left, op, right } => Ok(BoundExpr::Binary {
             left: Box::new(bind_expr(*left, qschema)?),

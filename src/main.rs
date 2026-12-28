@@ -29,7 +29,9 @@ fn main() -> ExitCode {
         [flag, script_path] if flag == "-f" || flag == "--file" => run_script(None, script_path),
 
         // Script sobre base de datos persistente: `minidb database.db script.sql`
-        [db_path, script_path] if is_sql_path(script_path) => run_script(Some(db_path), script_path),
+        [db_path, script_path] if is_sql_path(script_path) => {
+            run_script(Some(db_path), script_path)
+        }
 
         // Script sobre base de datos persistente con bandera: `minidb database.db -f script.sql`
         [db_path, flag, script_path] if flag == "-f" || flag == "--file" => {

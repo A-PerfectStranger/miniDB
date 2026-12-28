@@ -248,6 +248,10 @@ impl Database {
         self.tables.scan_table(&mut self.pager, table_name)
     }
 
+    pub fn count_rows(&mut self, table_name: &str) -> Result<u64> {
+        self.tables.count_rows(&mut self.pager, table_name)
+    }
+
     pub fn index_scan(
         &mut self,
         root_page: PageId,
@@ -256,9 +260,28 @@ impl Database {
         self.tables.index_scan(&mut self.pager, root_page, range)
     }
 
+    pub fn index_scan_limited(
+        &mut self,
+        table_name: &str,
+        root_page: PageId,
+        range: KeyRange,
+        limit: Option<usize>,
+    ) -> Result<Vec<(RecordId, Row)>> {
+        self.tables
+            .index_scan_limited(&mut self.pager, Some(table_name), root_page, range, limit)
+    }
+
     pub fn index_contains_key(&mut self, root_page: PageId, key: i64) -> Result<bool> {
         self.tables
             .index_contains_key(&mut self.pager, root_page, key)
+    }
+
+    pub fn add_column(&mut self, table_name: &str, column: ColumnSchema) -> Result<()> {
+        self.tables.add_column(&mut self.pager, table_name, column)
+    }
+
+    pub fn drop_index(&mut self, index_name: &str) -> Result<()> {
+        self.tables.drop_index(&mut self.pager, index_name)
     }
 
     pub fn delete_rows(&mut self, table_name: &str, rids: &[RecordId]) -> Result<usize> {

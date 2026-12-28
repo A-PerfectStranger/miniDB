@@ -46,7 +46,9 @@ fn data_survives_close_and_reopen() {
 
         assert_eq!(store.set("nombre".into(), "Andres".into()).unwrap(), None);
         assert_eq!(
-            store.set("bio".into(), "Desarrollador en Rust 🦀".into()).unwrap(),
+            store
+                .set("bio".into(), "Desarrollador en Rust 🦀".into())
+                .unwrap(),
             None
         );
         assert_eq!(store.len(), 2);
@@ -168,9 +170,7 @@ fn deletes_and_reinserts_reclaim_page_space_without_unbounded_growth() {
     // 20 ciclos de llenar ~3 KiB y borrar todo: debería seguir usando solo 2 páginas (header + 1 data page)
     for round in 0..20 {
         for i in 0..3 {
-            store
-                .set(format!("r{round}_{i}"), "D".repeat(900))
-                .unwrap();
+            store.set(format!("r{round}_{i}"), "D".repeat(900)).unwrap();
         }
         for i in 0..3 {
             assert!(store.delete(&format!("r{round}_{i}")).unwrap());

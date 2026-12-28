@@ -168,7 +168,10 @@ struct CachedPage {
 
 #[derive(Debug)]
 enum PagerBackend {
-    File { file: File, wal: Wal },
+    File {
+        file: File,
+        wal: Wal,
+    },
     /// Modo `:memory:` con almacenamiento respaldo por página.
     Memory(Vec<Box<[u8; PAGE_SIZE]>>),
 }
@@ -480,10 +483,7 @@ impl Pager {
     pub fn read_page(&mut self, page_id: PageId) -> Result<&Page> {
         self.ensure_loaded(page_id)?;
         let tick = self.next_tick();
-        let entry = self
-            .pages
-            .get_mut(&page_id)
-            .expect("página recién cargada");
+        let entry = self.pages.get_mut(&page_id).expect("página recién cargada");
         entry.last_used = tick;
         Ok(&entry.page)
     }
@@ -491,10 +491,7 @@ impl Pager {
     pub fn read_page_mut(&mut self, page_id: PageId) -> Result<&mut Page> {
         self.ensure_loaded(page_id)?;
         let tick = self.next_tick();
-        let entry = self
-            .pages
-            .get_mut(&page_id)
-            .expect("página recién cargada");
+        let entry = self.pages.get_mut(&page_id).expect("página recién cargada");
         entry.dirty = true;
         entry.last_used = tick;
         Ok(&mut entry.page)
@@ -612,9 +609,7 @@ impl Pager {
         let victim_id = self
             .pages
             .iter()
-            .filter(|&(&id, entry)| {
-                id != 0 && Some(id) != protected && (!in_tx || !entry.dirty)
-            })
+            .filter(|&(&id, entry)| id != 0 && Some(id) != protected && (!in_tx || !entry.dirty))
             .min_by_key(|&(_, entry)| entry.last_used)
             .map(|(&id, _)| id);
 
@@ -788,13 +783,19 @@ mod tests {
         let bad_magic = temp_db_path("bad_magic");
         cleanup(&bad_magic);
         fs::write(&bad_magic, vec![0xAA; PAGE_SIZE]).unwrap();
-        assert!(matches!(Pager::open(&bad_magic), Err(DbError::CorruptData(_))));
+        assert!(matches!(
+            Pager::open(&bad_magic),
+            Err(DbError::CorruptData(_))
+        ));
         cleanup(&bad_magic);
 
         let truncated = temp_db_path("truncated");
         cleanup(&truncated);
         fs::write(&truncated, vec![0u8; 100]).unwrap();
-        assert!(matches!(Pager::open(&truncated), Err(DbError::CorruptData(_))));
+        assert!(matches!(
+            Pager::open(&truncated),
+            Err(DbError::CorruptData(_))
+        ));
         cleanup(&truncated);
     }
 

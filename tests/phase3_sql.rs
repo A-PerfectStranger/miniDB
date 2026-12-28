@@ -78,7 +78,10 @@ SELECT * FROM users WHERE age > 23;
 EXIT
 ";
     let out1 = run_minidb_cli(db_file.path(), session1);
-    assert!(out1.contains("id\tname\tage\n2\tLaura\t25\n"), "salida real:\n{out1}");
+    assert!(
+        out1.contains("id\tname\tage\n2\tLaura\t25\n"),
+        "salida real:\n{out1}"
+    );
 
     // Sesión 2: reabrir database.db en un proceso nuevo y comprobar persistencia
     let session2 = "\
@@ -87,8 +90,14 @@ SELECT name, age FROM users WHERE age > 23;
 EXIT
 ";
     let out2 = run_minidb_cli(db_file.path(), session2);
-    assert!(out2.contains("users\n"), "SHOW TABLES debe listar 'users':\n{out2}");
-    assert!(out2.contains("name\tage\nLaura\t25\n"), "salida real:\n{out2}");
+    assert!(
+        out2.contains("users\n"),
+        "SHOW TABLES debe listar 'users':\n{out2}"
+    );
+    assert!(
+        out2.contains("name\tage\nLaura\t25\n"),
+        "salida real:\n{out2}"
+    );
 }
 
 #[test]
@@ -196,7 +205,10 @@ EXIT
         repl.run(Cursor::new(script.as_bytes()), &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("OK (1 fila eliminada)\n"), "salida:\n{text}");
-        assert!(text.contains("id\tbody\n1\thola; mundo\n"), "salida:\n{text}");
+        assert!(
+            text.contains("id\tbody\n1\thola; mundo\n"),
+            "salida:\n{text}"
+        );
     }
 
     // Reabrir, verificar que solo queda la fila 1 y luego hacer DROP TABLE

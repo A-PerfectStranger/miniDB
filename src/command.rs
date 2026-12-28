@@ -41,16 +41,12 @@ pub fn parse_command(input: &str) -> Result<Command> {
     match keyword.to_ascii_uppercase().as_str() {
         "SET" => {
             if rest.is_empty() {
-                return Err(DbError::SyntaxError(
-                    "uso: SET <clave> <valor>".to_string(),
-                ));
+                return Err(DbError::SyntaxError("uso: SET <clave> <valor>".to_string()));
             }
             let (key, value) = split_first_token(rest);
             let value = value.trim_end();
             if value.is_empty() {
-                return Err(DbError::SyntaxError(
-                    "uso: SET <clave> <valor>".to_string(),
-                ));
+                return Err(DbError::SyntaxError("uso: SET <clave> <valor>".to_string()));
             }
             Ok(Command::Set {
                 key: key.to_string(),

@@ -84,9 +84,8 @@ pub fn render_pages(db: &mut Database) -> Result<String> {
     }
 
     let page_count = pager.page_count();
-    let mut out = format!(
-        "=== miniDB Rayos X: Mapa de Páginas ({page_count} × {PAGE_SIZE} B) ===\n"
-    );
+    let mut out =
+        format!("=== miniDB Rayos X: Mapa de Páginas ({page_count} × {PAGE_SIZE} B) ===\n");
 
     for pid in 0..page_count {
         let owner = owners
@@ -119,9 +118,10 @@ pub fn render_pages(db: &mut Database) -> Result<String> {
 
 /// Dibuja en ASCII el B+ Tree real almacenado en disco para `table.column` (`.btree`).
 pub fn render_btree(db: &mut Database, table_name: &str, col_name: &str) -> Result<String> {
-    let schema = db.catalog().get_schema(table_name).ok_or_else(|| {
-        DbError::ExecutionError(format!("la tabla '{table_name}' no existe"))
-    })?;
+    let schema = db
+        .catalog()
+        .get_schema(table_name)
+        .ok_or_else(|| DbError::ExecutionError(format!("la tabla '{table_name}' no existe")))?;
     let (col_idx, col_schema) = schema.find_column(col_name).ok_or_else(|| {
         DbError::ExecutionError(format!(
             "la columna '{col_name}' no existe en la tabla '{}'",

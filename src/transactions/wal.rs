@@ -148,7 +148,10 @@ impl Wal {
 
     /// Registra una transacción completa (`BEGIN`, todas las `PageImage`, y `COMMIT`)
     /// de manera secuencial y duradera (`sync_data()`).
-    pub fn log_committed_transaction(&mut self, pages: &[(PageId, &[u8; PAGE_SIZE])]) -> Result<u64> {
+    pub fn log_committed_transaction(
+        &mut self,
+        pages: &[(PageId, &[u8; PAGE_SIZE])],
+    ) -> Result<u64> {
         let tx_id = self.next_tx_id;
         self.next_tx_id += 1;
 
@@ -265,7 +268,10 @@ impl Wal {
                     ..
                 } => {
                     active_txs.insert(tx_id);
-                    pending_pages.entry(tx_id).or_default().push((page_id, data));
+                    pending_pages
+                        .entry(tx_id)
+                        .or_default()
+                        .push((page_id, data));
                 }
                 WalRecord::Commit { tx_id, .. } => {
                     active_txs.remove(&tx_id);
@@ -431,10 +437,8 @@ mod tests {
 
     fn temp_pair(label: &str) -> (PathBuf, PathBuf) {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let db = std::env::temp_dir().join(format!(
-            "minidb_wal_{label}_{}_{id}.db",
-            std::process::id()
-        ));
+        let db =
+            std::env::temp_dir().join(format!("minidb_wal_{label}_{}_{id}.db", std::process::id()));
         let wal = wal_path_for(&db);
         let _ = fs::remove_file(&db);
         let _ = fs::remove_file(&wal);
@@ -486,7 +490,10 @@ mod tests {
         assert_eq!(&db_bytes[PAGE_SIZE..PAGE_SIZE + 4], b"GOOD");
 
         // Y el archivo .wal debe haber quedado limpio tras el checkpoint
-        assert_eq!(fs::metadata(&wal_path).unwrap().len(), WAL_HEADER_SIZE as u64);
+        assert_eq!(
+            fs::metadata(&wal_path).unwrap().len(),
+            WAL_HEADER_SIZE as u64
+        );
 
         let _ = fs::remove_file(&db_path);
         let _ = fs::remove_file(&wal_path);

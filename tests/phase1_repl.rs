@@ -71,7 +71,9 @@ fn repl_recovers_from_errors_and_ignores_blank_lines() {
     assert!(output.starts_with("minidb > minidb > minidb > Error:"));
     assert!(output.contains("Error: error de sintaxis: uso: SET <clave> <valor>"));
     assert!(output.contains("Error: error de sintaxis: uso: GET <clave>"));
-    assert!(output.contains("Error: error de sintaxis: uso: DELETE <clave> (demasiados argumentos)"));
+    assert!(
+        output.contains("Error: error de sintaxis: uso: DELETE <clave> (demasiados argumentos)")
+    );
     assert!(output.contains("Error: comando desconocido: 'UNKNOWN'"));
     assert!(output.contains("minidb > ok\n"));
 }
