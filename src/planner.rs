@@ -718,6 +718,7 @@ impl Planner {
 
         // Ruta ultra-rápida O(páginas): `SELECT COUNT(*) FROM tabla;` sin filtro, JOIN ni HAVING.
         if join.is_none()
+            && limit != Some(0)
             && filter.is_none()
             && group_by.is_none()
             && having.is_none()

@@ -10,6 +10,7 @@ pub const PAGE_TYPE_BTREE_LEAF: u8 = 2;
 pub const PAGE_TYPE_BTREE_INTERNAL: u8 = 3;
 
 const BTREE_HEADER_SIZE: usize = 16;
+const MAX_DEPTH: usize = 64;
 const INDEX_KEY_SIZE: usize = 14; // i64 (8) + page_id u32 (4) + slot_id u16 (2)
 const CHILD_PTR_SIZE: usize = 4; // PageId (u32)
 
@@ -287,7 +288,7 @@ impl BPlusTree {
         let max_internal = max_internal_keys.clamp(2, DEFAULT_MAX_INTERNAL_KEYS);
 
         if let Some((promoted, right_page)) =
-            insert_recursive(pager, root_page, entry, max_leaf, max_internal)?
+            insert_recursive(pager, root_page, entry, max_leaf, max_internal, 1)?
         {
             let new_root_id = pager.allocate_page()?;
             let new_root = InternalNode {
@@ -444,7 +445,7 @@ impl BPlusTree {
     pub fn collect_pages(pager: &mut Pager, root_page: PageId) -> Result<Vec<PageId>> {
         let mut out = Vec::new();
         let mut visited = HashSet::new();
-        collect_pages_dfs(pager, root_page, &mut visited, &mut out)?;
+        collect_pages_dfs(pager, root_page, &mut visited, &mut out, 1)?;
         Ok(out)
     }
 
@@ -510,16 +511,19 @@ fn collect_pages_dfs(
     page_id: PageId,
     visited: &mut HashSet<PageId>,
     out: &mut Vec<PageId>,
+    depth: usize,
 ) -> Result<()> {
-    if !visited.insert(page_id) {
-        return Ok(());
+    if depth > MAX_DEPTH || !visited.insert(page_id) {
+        return Err(DbError::CorruptData(format!(
+            "estructura B+ Tree inválida en página {page_id}"
+        )));
     }
     out.push(page_id);
     let page_type = pager.read_page(page_id)?.data()[0];
     if page_type == PAGE_TYPE_BTREE_INTERNAL {
         let node = InternalNode::read(pager.read_page(page_id)?.data())?;
         for child in node.children {
-            collect_pages_dfs(pager, child, visited, out)?;
+            collect_pages_dfs(pager, child, visited, out, depth + 1)?;
         }
     }
     Ok(())
@@ -674,7 +678,7 @@ fn find_leaf_page(
 
     loop {
         depth += 1;
-        if depth > 64 {
+        if depth > MAX_DEPTH {
             return Err(DbError::CorruptData(format!(
                 "ciclo detectado descendiendo por el B+ Tree en la página {current}"
             )));
@@ -711,21 +715,39 @@ fn insert_recursive(
     entry: IndexKey,
     max_leaf_keys: usize,
     max_internal_keys: usize,
+    depth: usize,
 ) -> Result<Option<(IndexKey, PageId)>> {
-    let page_type = pager.read_page(page_id)?.data()[0];
+    if depth > MAX_DEPTH {
+        return Err(DbError::CorruptData(
+            "profundidad de B+ Tree inválida".into(),
+        ));
+    }
+    let buf = pager.read_page(page_id)?.data();
+    let count = usize::from(u16::from_le_bytes([buf[2], buf[3]]));
 
-    match page_type {
+    match buf[0] {
         PAGE_TYPE_BTREE_LEAF => {
-            let mut leaf = LeafNode::read(pager.read_page(page_id)?.data())?;
-            match leaf.entries.binary_search(&entry) {
-                Ok(_) => return Ok(None), // Entrada idéntica ya presente
-                Err(pos) => leaf.entries.insert(pos, entry),
+            if count > DEFAULT_MAX_LEAF_KEYS {
+                return Err(DbError::CorruptData(
+                    "demasiadas claves en hoja B+ Tree".into(),
+                ));
             }
-
-            if leaf.entries.len() <= max_leaf_keys {
-                leaf.write(pager.read_page_mut(page_id)?.data_mut());
+            let pos = raw_leaf_lower_bound(buf, count, entry);
+            if pos < count && raw_leaf_entry(buf, pos) == entry {
                 return Ok(None);
             }
+            // Sin división solo hay que desplazar la cola de la hoja.
+            if count < max_leaf_keys {
+                let start = BTREE_HEADER_SIZE + pos * INDEX_KEY_SIZE;
+                let end = BTREE_HEADER_SIZE + count * INDEX_KEY_SIZE;
+                let buf = pager.read_page_mut(page_id)?.data_mut();
+                buf.copy_within(start..end, start + INDEX_KEY_SIZE);
+                entry.write_to(&mut buf[start..start + INDEX_KEY_SIZE]);
+                buf[2..4].copy_from_slice(&((count + 1) as u16).to_le_bytes());
+                return Ok(None);
+            }
+            let mut leaf = LeafNode::read(buf)?;
+            leaf.entries.insert(pos, entry);
 
             // División de hoja: el separador se COPIA hacia arriba (permanece en la hoja derecha).
             let mid = leaf.entries.len() / 2;
@@ -754,16 +776,26 @@ fn insert_recursive(
             Ok(Some((promoted, right_id)))
         }
         PAGE_TYPE_BTREE_INTERNAL => {
-            let mut node = InternalNode::read(pager.read_page(page_id)?.data())?;
-            let child_idx = node.keys.partition_point(|sep| sep <= &entry);
-            let child_page = node.children[child_idx];
-
-            let Some((sep, right_child)) =
-                insert_recursive(pager, child_page, entry, max_leaf_keys, max_internal_keys)?
+            if count > DEFAULT_MAX_INTERNAL_KEYS {
+                return Err(DbError::CorruptData(
+                    "demasiadas claves en nodo interno B+ Tree".into(),
+                ));
+            }
+            let child_idx = raw_internal_child_index(buf, count, entry);
+            let child_page = raw_internal_child(buf, child_idx);
+            let Some((sep, right_child)) = insert_recursive(
+                pager,
+                child_page,
+                entry,
+                max_leaf_keys,
+                max_internal_keys,
+                depth + 1,
+            )?
             else {
                 return Ok(None);
             };
 
+            let mut node = InternalNode::read(pager.read_page(page_id)?.data())?;
             node.keys.insert(child_idx, sep);
             node.children.insert(child_idx + 1, right_child);
 

@@ -4,6 +4,7 @@ pub mod command;
 pub mod csv;
 pub mod error;
 pub mod executor;
+mod files;
 pub mod index;
 pub mod inspect;
 pub mod lexer;

@@ -170,6 +170,7 @@ fn crash_after_wal_commit_recovers_all_committed_data_automatically() {
         exec.database_mut()
             .commit_to_wal_only_for_crash_test()
             .unwrap();
+        drop(exec);
         // Simulamos además una cola corrupta/truncada de una transacción posterior interrumpida.
         let mut wal_file = OpenOptions::new()
             .append(true)
@@ -262,4 +263,126 @@ fn rejects_invalid_transaction_lifecycle_calls() {
         Err(DbError::ExecutionError(_))
     ));
     exec.execute_sql("ROLLBACK;").unwrap();
+}
+
+#[test]
+fn second_opener_cannot_replay_a_live_wal() {
+    let db = TempDbFile::new("exclusive");
+    let mut owner = Executor::open(db.path()).unwrap();
+    owner.execute_sql("BEGIN").unwrap();
+    owner.execute_sql("CREATE TABLE saved (id INT)").unwrap();
+    owner
+        .database_mut()
+        .commit_to_wal_only_for_crash_test()
+        .unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_minidb"))
+        .arg(db.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(Executor::open(db.path()).is_err());
+    drop(owner);
+    let reopened = Executor::open(db.path()).unwrap();
+    assert_eq!(reopened.database().last_recovery().committed_txs, 1);
+    assert_eq!(reopened.database().table_names(), ["saved"]);
+}
+
+#[test]
+fn failed_autocommit_update_restores_every_row_and_index() {
+    let db = TempDbFile::new("undo_update");
+    let mut exec = Executor::open_with_cache_capacity(db.path(), 2).unwrap();
+    exec.execute_sql_script(
+        "CREATE TABLE t (id INT PRIMARY KEY, note TEXT, pad TEXT);
+        INSERT INTO t VALUES (1, 'a', '');",
+    )
+    .unwrap();
+    exec.execute_sql(&format!(
+        "INSERT INTO t VALUES (2, 'b', '{}')",
+        "x".repeat(3000)
+    ))
+    .unwrap();
+    let err = exec.execute_sql(&format!("UPDATE t SET note = '{}'", "y".repeat(2000)));
+    assert!(matches!(err, Err(DbError::RecordTooLarge { .. })));
+    assert!(!exec.database().in_transaction());
+    drop(exec);
+    let mut reopened = Executor::open(db.path()).unwrap();
+    assert_eq!(
+        reopened
+            .execute_sql("SELECT note FROM t WHERE id >= 1 ORDER BY id")
+            .unwrap(),
+        ExecutionResult::QueryResult {
+            columns: vec!["note".into()],
+            rows: vec![vec![Value::Text("a".into())], vec![Value::Text("b".into())]]
+        }
+    );
+}
+
+#[test]
+fn recovery_rejects_unrelated_files_and_noncontiguous_pages() {
+    use minidb::storage::PAGE_SIZE;
+    use minidb::transactions::Wal;
+
+    let db = TempDbFile::new("wal_validation");
+    let path = wal_path_for(db.path());
+    fs::write(&path, b"other").unwrap();
+    assert!(matches!(
+        Executor::open(db.path()),
+        Err(DbError::CorruptData(_))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), b"other");
+    fs::write(&path, b"MWAL").unwrap();
+    let exec = Executor::open(db.path()).unwrap();
+    assert!(exec.database().last_recovery().truncated_tail);
+    drop(exec);
+    let original = fs::read(db.path()).unwrap();
+    let mut wal = Wal::open(&path).unwrap();
+    wal.log_committed_transaction(&[(2, &[0; PAGE_SIZE])])
+        .unwrap();
+    drop(wal);
+    assert!(matches!(
+        Executor::open(db.path()),
+        Err(DbError::CorruptData(_))
+    ));
+    assert_eq!(fs::read(db.path()).unwrap(), original);
+}
+
+#[test]
+fn recovery_replays_all_batches_and_discards_incomplete_transaction() {
+    use minidb::storage::PAGE_SIZE;
+    use minidb::transactions::Wal;
+
+    let db = TempDbFile::new("batches");
+    let path = wal_path_for(db.path());
+    let data = [42; PAGE_SIZE];
+    let pages: Vec<_> = (0..35).map(|id| (id, &data)).collect();
+    let mut wal = Wal::open(&path).unwrap();
+    wal.log_committed_transaction(&pages).unwrap();
+    wal.log_uncommitted_pages(&[(0, &[0; PAGE_SIZE])]).unwrap();
+    drop(wal);
+    let report = Wal::recover_into_db_file(db.path(), &path).unwrap();
+    assert_eq!(report.replayed_pages, 35);
+    assert_eq!(report.discarded_uncommitted_txs, 1);
+    assert_eq!(fs::read(db.path()).unwrap(), vec![42; PAGE_SIZE * 35]);
+}
+
+#[cfg(unix)]
+#[test]
+fn database_and_wal_are_private_and_reject_links() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let db = TempDbFile::new("private");
+    let alias = TempDbFile::new("alias");
+    let wal = wal_path_for(db.path());
+    drop(Executor::open(db.path()).unwrap());
+    for path in [db.path(), wal.as_path()] {
+        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+    }
+    symlink(db.path(), alias.path()).unwrap();
+    assert!(Executor::open(alias.path()).is_err());
+    fs::remove_file(alias.path()).unwrap();
+    fs::hard_link(db.path(), alias.path()).unwrap();
+    assert!(Executor::open(alias.path()).is_err());
+    fs::remove_file(alias.path()).unwrap();
+    symlink(&wal, wal_path_for(alias.path())).unwrap();
+    assert!(Executor::open(alias.path()).is_err());
 }

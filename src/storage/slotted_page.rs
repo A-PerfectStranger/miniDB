@@ -83,6 +83,7 @@ impl SlottedPage {
             )));
         }
 
+        let mut occupied = [false; PAGE_SIZE];
         let mut counted_live: u16 = 0;
         for slot_id in 0..slot_count {
             let (offset, length) = read_slot(buf, slot_id);
@@ -97,6 +98,12 @@ impl SlottedPage {
                     "ranura {slot_id} apunta fuera del área de datos ({start}..{end}, free_end={free_end})"
                 )));
             }
+            if occupied[start..end].contains(&true) {
+                return Err(DbError::CorruptData(format!(
+                    "ranura {slot_id} superpuesta"
+                )));
+            }
+            occupied[start..end].fill(true);
         }
 
         let live_count = Self::live_count(buf);
@@ -195,6 +202,13 @@ impl SlottedPage {
     pub fn get(buf: &[u8; PAGE_SIZE], slot_id: u16) -> Result<Option<&[u8]>> {
         if slot_id >= Self::slot_count(buf) {
             return Ok(None);
+        }
+        if buf[0] != PAGE_TYPE_SLOTTED_DATA
+            || usize::from(slot_id) >= (PAGE_SIZE - SLOTTED_HEADER_SIZE) / SLOT_SIZE
+        {
+            return Err(DbError::CorruptData(
+                "ranura fuera del directorio de página".into(),
+            ));
         }
         let (offset, length) = read_slot(buf, slot_id);
         if length == 0 {
@@ -336,6 +350,9 @@ fn validate_record_len(len: usize) -> Result<()> {
 
 fn find_tombstone_slot(buf: &[u8; PAGE_SIZE]) -> Option<u16> {
     let slot_count = SlottedPage::slot_count(buf);
+    if slot_count == SlottedPage::live_count(buf) {
+        return None;
+    }
     (0..slot_count).find(|&slot_id| read_slot(buf, slot_id).1 == 0)
 }
 

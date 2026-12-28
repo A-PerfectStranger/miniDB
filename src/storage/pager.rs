@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -169,8 +169,8 @@ struct CachedPage {
 #[derive(Debug)]
 enum PagerBackend {
     File {
-        file: File,
         wal: Wal,
+        file: crate::files::LockedFile,
     },
     /// Modo `:memory:` con almacenamiento respaldo por página.
     Memory(Vec<Box<[u8; PAGE_SIZE]>>),
@@ -241,16 +241,9 @@ impl Pager {
         let db_path = path.as_ref();
         let wal_path = wal_path_for(db_path);
 
-        // Fase de Crash Recovery: si existe un `.wal` con commits pendientes, los reaplicamos antes de abrir.
-        let last_recovery = Wal::recover_into_db_file(db_path, &wal_path)?;
-
+        let mut file = crate::files::open_locked(db_path)?;
+        let (wal, last_recovery) = Wal::open_and_recover(&mut file, &wal_path)?;
         let cache_capacity = capacity.max(2);
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(db_path)?;
 
         let file_len = file.metadata()?.len();
         let mut pages = HashMap::with_capacity(cache_capacity);
@@ -298,8 +291,6 @@ impl Pager {
             );
             header
         };
-
-        let wal = Wal::open(&wal_path)?;
 
         Ok(Self {
             backend: PagerBackend::File { file, wal },
@@ -809,7 +800,7 @@ mod tests {
             let _ = pager.allocate_page().unwrap();
             pager.flush_all().unwrap();
         }
-        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(PAGE_SIZE as u64).unwrap();
 
         assert!(matches!(Pager::open(&path), Err(DbError::CorruptData(_))));

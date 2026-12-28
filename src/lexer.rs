@@ -116,8 +116,13 @@ impl<'a> Lexer<'a> {
     /// Tokeniza la consulta completa terminando siempre con [`TokenKind::Eof`].
     pub fn tokenize(input: &'a str) -> Result<Vec<Token>> {
         let mut lexer = Self::new(input);
-        let mut tokens = Vec::new();
+        let mut tokens = Vec::with_capacity(16);
         loop {
+            if tokens.len() >= 16_384 {
+                return Err(DbError::SyntaxError(
+                    "demasiados tokens en una sentencia SQL".into(),
+                ));
+            }
             let token = lexer.next_token()?;
             let is_eof = token.kind == TokenKind::Eof;
             tokens.push(token);
@@ -318,7 +323,12 @@ impl<'a> Lexer<'a> {
 }
 
 fn keyword_from_str(s: &str) -> Option<Keyword> {
-    match s.to_ascii_uppercase().as_str() {
+    // TRANSACTION es la palabra reservada más larga. Evitar una reserva por identificador.
+    let mut buffer = [0; "TRANSACTION".len()];
+    let word = buffer.get_mut(..s.len())?;
+    word.copy_from_slice(s.as_bytes());
+    word.make_ascii_uppercase();
+    match std::str::from_utf8(word).ok()? {
         "CREATE" => Some(Keyword::Create),
         "TABLE" => Some(Keyword::Table),
         "INSERT" => Some(Keyword::Insert),

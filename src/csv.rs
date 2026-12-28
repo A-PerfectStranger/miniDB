@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
@@ -20,8 +20,10 @@ pub fn export_table_to_csv(
         .ok_or_else(|| DbError::ExecutionError(format!("la tabla '{table_name}' no existe")))?
         .clone();
 
-    let rows = db.scan_table(&schema.name)?;
-    let file = File::create(csv_path)?;
+    let mut count = 0;
+    let file = crate::files::private_options()
+        .create_new(true)
+        .open(csv_path)?;
     let mut writer = BufWriter::new(file);
 
     // Cabecera CSV
@@ -32,7 +34,7 @@ pub fn export_table_to_csv(
         .collect();
     writeln!(writer, "{}", headers.join(","))?;
 
-    for (_, row) in &rows {
+    db.visit_table(&schema.name, |_, row| {
         let fields: Vec<String> = row
             .values
             .iter()
@@ -42,9 +44,11 @@ pub fn export_table_to_csv(
             })
             .collect();
         writeln!(writer, "{}", fields.join(","))?;
-    }
+        count += 1;
+        Ok(true)
+    })?;
     writer.flush()?;
-    Ok(rows.len())
+    Ok(count)
 }
 
 /// Importa filas desde un archivo CSV estándar (RFC 4180) hacia `table_name`.
@@ -85,9 +89,10 @@ pub fn import_csv_into_table(
     let pk_col = schema.columns.iter().position(|c| c.primary_key);
     let mut existing_pks: HashSet<Value> = HashSet::new();
     if let Some(pk_idx) = pk_col {
-        for (_, row) in db.scan_table(&schema.name)? {
-            existing_pks.insert(row.values[pk_idx].clone());
-        }
+        db.visit_table(&schema.name, |_, mut row| {
+            existing_pks.insert(row.values.swap_remove(pk_idx));
+            Ok(true)
+        })?;
     }
 
     let mut parsed_rows = Vec::with_capacity(records.len().saturating_sub(start_idx));
