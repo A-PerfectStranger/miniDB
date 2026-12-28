@@ -1,224 +1,110 @@
-<div align="center">
+# miniDB
 
-```text
-                 _       _ ____  ____
-     _ __ ___   (_)_ __ (_)  _ \| __ )
-    | '_ ` _ \  | | '_ \| | | | |  _ \
-    | | | | | | | | | | | | |_| | |_) |
-    |_| |_| |_| |_|_| |_|_|____/|____/
-```
-
-### The X-Ray Relational Database Engine in Pure Rust
-
-**Zero external dependencies · 4 KiB Slotted Pages · On-Disk B+ Trees · LRU Buffer Pool · WAL + CRC32 Crash Recovery**
+[Español](README.es.md) · [Architecture](docs/architecture.md) · [Releases](https://github.com/A-PerfectStranger/miniDB/releases) · [MIT license](LICENSE)
 
 [![CI](https://github.com/A-PerfectStranger/miniDB/actions/workflows/ci.yml/badge.svg)](https://github.com/A-PerfectStranger/miniDB/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/A-PerfectStranger/miniDB)](https://github.com/A-PerfectStranger/miniDB/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-2024%20%7C%200%20Deps-orange.svg)](Cargo.toml)
 
-<br/>
+**Run a SQL query, inspect its plan, then look inside the index it used.** miniDB is a local relational database and interactive shell built with the Rust standard library. Use it to study how a query turns into reads and writes on 4 KiB pages.
 
-![miniDB Interactive Terminal Demo](docs/demo.gif)
+![Terminal session showing SQL queries and miniDB's X-Ray tools](docs/demo.gif)
 
-</div>
+## Try it from source
 
----
+Install [Rust 1.89 or newer](https://rustup.rs/) and Git. From a directory you control, run
 
-## Why miniDB?
-
-**miniDB** is a single-file relational database engine written **100% from scratch in pure Rust** (`std` only — literally **zero crates** in `Cargo.toml`). Every layer is hand-crafted and transparent: SQL lexer, recursive-descent parser, query planner, zero-clone executor, 4 KiB slotted pages, on-disk B+ Trees, bounded LRU buffer pool, and CRC32-verified Write-Ahead Logging.
-
-What makes **miniDB** unique is its built-in **Live X-Ray Mode**: directly from the SQL prompt, you can inspect the physical 4 KiB pages inside your `.db` file (`.pages`), render your on-disk B+ Tree structure in ASCII (`.btree`), and watch the LRU buffer pool hit rate in real time (`.stats`).
-
----
-
-## Quick Install
-
-### One-Command Install (Linux & macOS)
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/A-PerfectStranger/miniDB/main/install.sh | sh
+```sh
+git clone https://github.com/A-PerfectStranger/miniDB.git
+cd miniDB
+cargo run --release --locked
 ```
 
-### Download Prebuilt Binaries
-
-Download standalone binaries for Linux, macOS, and Windows from [**GitHub Releases**](https://github.com/A-PerfectStranger/miniDB/releases).
-
-### Install via Cargo
-
-```bash
-cargo install --git https://github.com/A-PerfectStranger/miniDB
-```
-
----
-
-## Usage
-
-```bash
-# Open or create a persistent database interactively
-minidb database.db
-
-# Execute a .sql script file directly (no interactive prompts, proper exit codes)
-minidb database.db schema.sql
-minidb database.db -f queries.sql
-
-# Open an ephemeral in-memory database (or run a standalone .sql script)
-minidb
-minidb demo.sql
-```
-
----
-
-## Key Features
-
-- **Full Relational SQL**: `CREATE TABLE [IF NOT EXISTS]`, `ALTER TABLE ... ADD COLUMN` (instant O(1)), `CREATE/DROP INDEX`, `DROP TABLE [IF EXISTS]`, `INSERT`, `UPDATE`, `DELETE`, `SELECT [DISTINCT]`, `INNER JOIN` & `LEFT JOIN` (**Hash Join** `O(N + M)`), `WHERE` (`AND`, `OR`, `NOT`, `IS [NOT] NULL`, `LIKE`, `BETWEEN`), `GROUP BY`, `HAVING`, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, `ORDER BY`, `LIMIT`, `EXPLAIN`, `SHOW TABLES`.
-- **High-Speed Storage & Query Engine**:
-  - **Zero-Allocation B+ Tree Search**: Binary search directly over raw `&[u8; 4096]` page slices with early-exit `LIMIT` pushdown.
-  - **O(pages) `FastHeaderCount`**: Unfiltered `SELECT COUNT(*)` reads slotted-page headers without decoding a single row.
-  - **Zero-Clone Expression Evaluation**: Uses `Cow<'_, Value>` to avoid per-row `String` heap allocations during filtering.
-- **ACID Transactions & Crash Recovery**: `BEGIN [TRANSACTION]`, `COMMIT`, `ROLLBACK` with a **NO-STEAL** LRU buffer pool, sequential **Write-Ahead Log** (`.wal`) protected by **IEEE 802.3 CRC32** checksums, and automatic **REDO** recovery on reopen.
-- **Live X-Ray Introspection**:
-  - `.pages` — visual occupancy/fragmentation map of every 4 KiB page.
-  - `.btree <table> <col>` — live ASCII tree view of on-disk B+ Tree internal & leaf nodes.
-  - `.stats` — live storage footprint and LRU cache metrics (`hits`, `misses`, `evictions`).
-- **Developer-Friendly REPL**: `.mode table | tsv | json | csv`, `.timer on | off`, `.read <file.sql>`, atomic `.import <file.csv> <table>`, `.export <table> <file.csv>`, and `.help`.
-
----
-
-## Examples
-
-### SQL, B+ Tree IndexScan & `EXPLAIN`
+This starts an in-memory session. Paste the following SQL into the prompt. End each statement with a semicolon.
 
 ```sql
-minidb > .mode table
-minidb > .timer on
-
-minidb > CREATE TABLE users (id INT PRIMARY KEY, name TEXT, age INT);
-minidb > INSERT INTO users VALUES (1, 'Carlos', 22);
-minidb > INSERT INTO users VALUES (2, 'Laura', 25);
-minidb > INSERT INTO users VALUES (3, 'Mateo', 30);
-
-minidb > CREATE INDEX idx_age ON users (age);
-minidb > EXPLAIN SELECT * FROM users WHERE age BETWEEN 23 AND 30;
-IndexScan(table=users, index=idx_age, range=[23, 30])
-
-minidb > SELECT * FROM users WHERE age BETWEEN 23 AND 30 ORDER BY age DESC;
-┌────┬───────┬─────┐
-│ id │ name  │ age │
-├────┼───────┼─────┤
-│ 3  │ Mateo │ 30  │
-│ 2  │ Laura │ 25  │
-└────┴───────┴─────┘
+CREATE TABLE users (id INT PRIMARY KEY, name TEXT, age INT);
+BEGIN;
+INSERT INTO users VALUES (1, 'Carlos', 22);
+INSERT INTO users VALUES (2, 'Laura', 25);
+INSERT INTO users VALUES (3, 'Mateo', 30);
+COMMIT;
+EXPLAIN SELECT name FROM users WHERE age BETWEEN 23 AND 30;
+CREATE INDEX idx_age ON users (age);
+EXPLAIN SELECT name FROM users WHERE age BETWEEN 23 AND 30;
+SELECT name, age FROM users WHERE age BETWEEN 23 AND 30 ORDER BY age DESC;
 ```
 
-### `LEFT JOIN`, `GROUP BY`, `HAVING` & Aggregations
-
-```sql
-minidb > SELECT users.name, COUNT(orders.id), SUM(orders.amount), AVG(orders.amount)
-   ...> FROM users LEFT JOIN orders ON users.id = orders.user_id
-   ...> GROUP BY users.name
-   ...> HAVING COUNT(orders.id) >= 1
-   ...> ORDER BY users.name ASC;
-```
-
-### Live X-Ray Mode (`.pages`, `.btree`, `.stats`)
+The first plan scans the table. After `CREATE INDEX`, the same query uses the B+ tree to find the age range.
 
 ```text
-minidb > .pages
-=== miniDB Rayos X: Mapa de Páginas (5 × 4096 B) ===
-P000 | Header  | MINIDB01 v1 | 4096B | pages=5 | kv=P0 | catalog=P2
-P001 | B+Leaf  |   3/291 entradas | keys=[1..3] | next=P0 | Index 'pk_users_id' (users.id)
-P002 | Slotted | [..........]   2% | slots=1/1 | libre=3929B | frag=65B | next=P0 | Catalog
-P003 | Slotted | [..........]   2% | slots=3/3 | libre=3977B | frag=0B | next=P0 | Table 'users'
-P004 | B+Leaf  |   3/291 entradas | keys=[22..30] | next=P0 | Index 'idx_age' (users.age)
-
-minidb > .btree users age
-=== miniDB Rayos X: Índice 'idx_age' en users.age ===
-B+ Tree (root=P4, altura=1, páginas=1, entradas=3)
-[P4 Hoja] [22, 25, 30] -> next:∅
+SeqScan(table=users) -> Filter
+IndexScan(table=users, index=idx_age, range=[23, 30])
 ```
 
----
+The final query returns Mateo (30), then Laura (25). In the same session, try these commands one per line, without semicolons.
 
-## Benchmarks
+| Command | What to look for |
+| --- | --- |
+| `.btree users age` | The leaf contains the sorted keys 22, 25 and 30. |
+| `.pages` | Find the table, catalog and two indexes. The integer primary key has its own index. |
+| `.stats` | Check page counts, cache hits, misses and evictions. |
+| `.mode table` | Run the last query again with table borders. Other modes are `tsv` (default), `csv` and `json`. |
+| `.timer on` | Time subsequent statements. Use `.timer off` to stop. |
+| `.help` | List supported syntax and commands. The shell messages are in Spanish. |
+| `EXIT` | Close the session. In-memory data disappears. |
 
-Run the built-in zero-dependency benchmark suite in release mode:
+## Save data and run scripts
 
-```bash
-cargo run --release --example benchmark
+Install the current checkout with `cargo install --path . --locked`. Run these commands from your system shell.
+
+```sh
+minidb                           # Interactive, in memory
+minidb demo.db                   # Open or create a local database
+minidb demo.sql                  # Run a SQL script in memory
+minidb demo.db -f demo.sql       # Run a script against demo.db
 ```
 
-Measured on **10,000 rows persisted on disk** (Linux x86_64, Rust release with `lto = "fat"`, single **759 KiB** binary):
+You can save the SQL example above as `demo.sql` and run it against a fresh database. Scripts accept SQL and `--` comments. A failed script exits with a nonzero status. Earlier commits remain in the database. Use `BEGIN` and `COMMIT` to group related changes. In an interactive session, use `ROLLBACK` after an error in an open transaction.
 
-| Operation | Result | Notes |
-|---|---|---|
-| Bulk `INSERT` (10,000 rows, 1 WAL tx) | **71.1 ms** (**140,636 rows/s**) | 168 × 4 KiB pages |
-| `SELECT COUNT(*)` (`FastHeaderCount`) | **7.4 µs / query** | Header-only O(pages) count |
-| `CREATE INDEX` (10,000 rows) | **42.0 ms** | On-disk B+ Tree build |
-| Equality ×500 (`WHERE age = X`) | **25.5 ms** vs 1.09 s SeqScan | **43.0× speedup** |
-| Range ×200 (`age BETWEEN 30 AND 32`) | **28.2 ms** vs 547.6 ms SeqScan | **19.4× speedup** |
-| Primary Key Lookup (`WHERE id = X`) | **3.6 µs / query** | Zero-alloc raw-page binary search |
-| `IndexScan + LIMIT 5` | **4.7 µs / query** | Early-exit B+ Tree scan |
-| Buffer Pool LRU Hit Rate | **99.99%** | 511,545 hits / 69 misses |
+| Inside the shell | Behavior |
+| --- | --- |
+| `.read demo.sql` | Execute SQL in the current session. |
+| `.export users users.csv` | Create a new file with a header. Existing paths are refused. |
+| `.import users.csv users` | Load into an existing table in column order. A matching header is optional. Import starts its own transaction only if none is active. |
 
-### Head-to-Head CLI Comparison vs `sqlite3` (10,000 rows)
+Dot-command paths cannot contain spaces. CSV import treats empty fields and the word `NULL` as SQL nulls. Use database backups to preserve those distinctions.
 
-| Workload | `miniDB v1.0.0` | `sqlite3` |
-|---|---|---|
-| CLI Load 10,000 rows + `CREATE INDEX` | 152.5 ms | 127.2 ms |
-| CLI 202 queries (`COUNT(*)` + 200 PK lookups + `BETWEEN` range) | **6.6 ms** | 10.5 ms |
+<details>
+<summary>Install a released binary</summary>
 
-> *Honest note*: SQLite is a 25-year-old production powerhouse with superior varint storage compression and full SQL-92/MVCC coverage. miniDB focuses on clean, hackable, zero-dependency Rust internals while staying competitive—and even faster on lightweight indexed lookup and header-count workloads.
+Choose a matching archive and SHA-256 digest from [GitHub Releases](https://github.com/A-PerfectStranger/miniDB/releases). The latest release may predate this checkout.
 
----
+On Linux or macOS, review [install.sh](install.sh) in this checkout and run `sh install.sh` where a matching archive is available. It checks the release digest before installing into `~/.local/bin`. Set `MINIDB_VERSION` to a release tag, `MINIDB_INSTALL_DIR` to change the destination, or `MINIDB_SHA256` to pin a digest obtained independently. A checksum hosted alongside the binary relies on the same release account.
 
-## Architecture
+</details>
 
-```mermaid
-flowchart TD
-    A[SQL / .sql / Dot-Command] --> B[Lexer]
-    B --> C[Parser]
-    C --> D[AST]
-    D --> E[Planner & Optimizer]
-    E --> F[Zero-Clone Executor]
-    F --> G[TableStore & Catalog]
-    G --> H[SlottedPage 4 KiB]
-    G --> I[On-Disk B+ Tree]
-    H --> J[Pager + LRU Buffer Pool + NO-STEAL]
-    I --> J
-    J --> K[WAL + CRC32]
-    J --> L[.db File]
-```
+## What the engine supports
 
-Read the complete binary format and subsystem deep-dive in [**docs/architecture.md**](docs/architecture.md).
+- **Schema and writes** — `INT`, `TEXT`, `BOOL`, `NULL`, primary keys, `CREATE TABLE`, `ALTER TABLE ... ADD COLUMN`, `INSERT`, `UPDATE`, `DELETE`, `DROP TABLE` and `SHOW TABLES`.
+- **Queries** — `DISTINCT`, comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `LIKE`, `BETWEEN`, inner and left joins, `GROUP BY`, `HAVING`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `ORDER BY` and `LIMIT`.
+- **Indexes** — `CREATE INDEX` and `DROP INDEX` for single integer columns. Use `EXPLAIN` to see the selected plan. Eligible scans stop once enough rows match.
+- **Storage** — Slotted pages, an LRU page cache and write-ahead logging (WAL). Unfiltered `COUNT(*)` reads page headers. The [architecture guide](docs/architecture.md) describes the disk format and recovery sequence.
 
----
+## Operating safely
 
-## Testing & Quality
+Use miniDB for learning and trusted local workloads. It has no authentication, encryption or network access controls. Anyone who can read the files can read the data.
 
-```bash
+- Keep `demo.db` and `demo.db.wal` together in a private directory on a local filesystem with file locking. One session opens the pair exclusively. Close miniDB before copying both files for backup or restore.
+- New database, WAL and CSV export files request owner-only permissions on Unix. Check permissions on existing files yourself. Use regular files and avoid links.
+- Reopening applies committed WAL transactions. CRC32 detects accidental damage. It cannot authenticate changes. Only open trusted files and scripts, and never interpolate untrusted input into SQL.
+- An encoded row must fit in 4,076 bytes. Statements allow 16,383 tokens, 32 levels of parentheses and `EXPLAIN` combined, and 128 occurrences of `AND`, `OR` and `NOT` combined. Large transactions retain modified pages in memory. Keep batches small enough for available RAM.
+
+## Check and benchmark
+
+```sh
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --locked
+cargo run --release --locked --example benchmark
 ```
 
-All **68 automated tests** (35 unit + 33 integration tests covering multi-process persistence, deep B+ Tree splits, LRU evictions, WAL crash recovery with torn-write simulation, joins, aggregates, CSV, and `.sql` scripts) run automatically on every push via [GitHub Actions](.github/workflows/ci.yml).
-
----
-
-## Roadmap
-
-- [ ] **MVCC & Concurrent Readers**: Snapshot isolation allowing non-blocking parallel reads alongside WAL writers.
-- [ ] **Composite & `TEXT` B+ Tree Indexes**: Multi-column indexes `(a, b)` and lexicographical prefix indexing on `TEXT` columns.
-- [ ] **Cost-Based Query Optimizer**: Table statistics (`ANALYZE`), selectivity estimation, and join order selection.
-- [ ] **Subqueries & CTEs**: `IN (SELECT ...)`, scalar subqueries, and `WITH` common table expressions.
-- [ ] **Compact Varint Row Encoding**: Reduce `.db` file footprint by encoding small integers with variable-length varints.
-- [ ] **Interactive Crash-Recovery Simulator**: `.crash-sim` command to demonstrate WAL REDO recovery live inside the REPL.
-- [ ] **Network Server Mode**: Optional PostgreSQL wire-protocol adapter for external SQL clients.
-
----
-
-## License
-
-Licensed under the [**MIT License**](LICENSE). Built with care in pure Rust.
+The [benchmark](examples/benchmark.rs) creates a temporary database, inserts 10,000 rows and compares sequential and indexed queries. It checks that both plans return the same total row counts. Compare several runs on the same machine. [See the measurements and method](docs/benchmarks.md).

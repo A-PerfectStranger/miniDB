@@ -105,6 +105,11 @@ impl TableSchema {
         let first_page = read_u32_le(bytes, &mut cursor)?;
         let col_count = usize::from(read_u16_le(bytes, &mut cursor)?);
 
+        if col_count > (bytes.len() - cursor) / 6 {
+            return Err(DbError::CorruptData(
+                "cantidad de columnas inválida en catálogo".into(),
+            ));
+        }
         let mut columns = Vec::with_capacity(col_count);
         for _ in 0..col_count {
             let col_name = read_string(bytes, &mut cursor)?;
@@ -138,6 +143,11 @@ impl TableSchema {
         let mut indexes = Vec::new();
         if cursor < bytes.len() {
             let idx_count = usize::from(read_u16_le(bytes, &mut cursor)?);
+            if idx_count > (bytes.len() - cursor) / 10 {
+                return Err(DbError::CorruptData(
+                    "cantidad de índices inválida en catálogo".into(),
+                ));
+            }
             indexes.reserve(idx_count);
             for _ in 0..idx_count {
                 let idx_name = read_string(bytes, &mut cursor)?;
@@ -345,7 +355,14 @@ impl TableStore {
             )));
         }
 
-        let existing_rows = self.scan_table(pager, table_name)?;
+        // Guardar solo las claves enteras y sus direcciones, no las filas completas.
+        let mut keys = Vec::new();
+        self.visit_table(pager, table_name, |rid, row| {
+            if let Some(Value::Int(val)) = row.values.get(column_index) {
+                keys.push((*val, rid));
+            }
+            Ok(true)
+        })?;
         let key = table_name.to_ascii_lowercase();
         let entry = self
             .tables
@@ -361,10 +378,8 @@ impl TableStore {
         }
 
         let mut root_page = BPlusTree::create(pager)?;
-        for (rid, row) in existing_rows {
-            if let Value::Int(val) = row.values[column_index] {
-                root_page = BPlusTree::insert(pager, root_page, val, rid)?;
-            }
+        for (val, rid) in keys {
+            root_page = BPlusTree::insert(pager, root_page, val, rid)?;
         }
 
         entry.schema.indexes.push(IndexSchema {
@@ -449,23 +464,39 @@ impl TableStore {
 
     /// Escanea secuencialmente todas las filas activas de una tabla (`SeqScan`).
     pub fn scan_table(&self, pager: &mut Pager, table_name: &str) -> Result<Vec<(RecordId, Row)>> {
-        let key = table_name.to_ascii_lowercase();
+        let mut rows = Vec::new();
+        self.visit_table(pager, table_name, |rid, row| {
+            rows.push((rid, row));
+            Ok(true)
+        })?;
+        Ok(rows)
+    }
+
+    /// Entrega una fila a la vez. El visitante devuelve false para detener el recorrido.
+    pub(crate) fn visit_table(
+        &self,
+        pager: &mut Pager,
+        table_name: &str,
+        mut visit: impl FnMut(RecordId, Row) -> Result<bool>,
+    ) -> Result<()> {
         let entry = self
             .tables
-            .get(&key)
+            .get(&table_name.to_ascii_lowercase())
             .ok_or_else(|| DbError::ExecutionError(format!("la tabla '{table_name}' no existe")))?;
-        let expected_cols = entry.schema.columns.len();
-
-        let mut rows = Vec::new();
         for &page_id in &entry.page_chain {
-            let page = pager.read_page(page_id)?;
-            for (slot_id, raw) in SlottedPage::live_records(page.data())? {
+            let data = pager.read_page(page_id)?.data();
+            for slot_id in 0..SlottedPage::slot_count(data) {
+                let Some(raw) = SlottedPage::get(data, slot_id)? else {
+                    continue;
+                };
                 let mut row = Row::decode(raw)?;
-                pad_row_for_schema(&mut row, expected_cols);
-                rows.push((RecordId { page_id, slot_id }, row));
+                pad_row_for_schema(&mut row, entry.schema.columns.len());
+                if !visit(RecordId { page_id, slot_id }, row)? {
+                    return Ok(());
+                }
             }
         }
-        Ok(rows)
+        Ok(())
     }
 
     /// Cuenta el total de filas vivas de una tabla leyendo solo los headers de página (`O(páginas)` sin decodificar filas).
@@ -621,9 +652,8 @@ impl TableStore {
 
         let mut deleted = 0;
         for &rid in rids {
-            if !indexes.is_empty()
-                && let Ok(row) = Self::fetch_row(pager, rid)
-            {
+            if !indexes.is_empty() {
+                let row = Self::fetch_row(pager, rid)?;
                 for idx in &indexes {
                     if let Some(Value::Int(val)) = row.values.get(idx.column_index) {
                         let _ = BPlusTree::delete(pager, idx.root_page, *val, rid)?;

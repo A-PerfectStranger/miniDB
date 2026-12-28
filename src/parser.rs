@@ -232,6 +232,23 @@ impl Parser {
 
     /// Analiza una sentencia SQL (con punto y coma opcional al final).
     pub fn parse_statement(&mut self) -> Result<Statement> {
+        // Limitar tanto la recursión del parser como la profundidad del AST
+        // que después recorren el planificador y el ejecutor (incluido DROP de Box).
+        let mut nesting = 0usize;
+        let mut operators = 0;
+        for token in &self.tokens {
+            match token.kind {
+                TokenKind::LParen | TokenKind::Keyword(Keyword::Explain) => nesting += 1,
+                TokenKind::RParen => nesting = nesting.saturating_sub(1),
+                TokenKind::Keyword(Keyword::Not | Keyword::And | Keyword::Or) => operators += 1,
+                _ => continue,
+            }
+            if nesting > 32 || operators > 128 {
+                return Err(DbError::SyntaxError(
+                    "sentencia SQL demasiado compleja".into(),
+                ));
+            }
+        }
         let stmt = self.parse_statement_inner()?;
 
         if self.peek_kind() == &TokenKind::Semicolon {

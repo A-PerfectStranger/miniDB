@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{DbError, Result};
+use crate::files::open_locked;
 use crate::storage::{PAGE_SIZE, PageId};
 
 /// Firma mágica de 8 bytes al inicio del archivo `.wal`.
@@ -115,7 +116,7 @@ pub struct RecoveryReport {
 ///    automáticamente las transacciones confirmadas al volver a abrir la base.
 #[derive(Debug)]
 pub struct Wal {
-    file: File,
+    file: crate::files::LockedFile,
     next_lsn: u64,
     next_tx_id: u64,
 }
@@ -123,13 +124,7 @@ pub struct Wal {
 impl Wal {
     /// Abre o inicializa un archivo `.wal` en `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-
+        let mut file = open_locked(path.as_ref())?;
         let len = file.metadata()?.len();
         if len == 0 {
             write_wal_header(&mut file)?;
@@ -152,50 +147,44 @@ impl Wal {
         &mut self,
         pages: &[(PageId, &[u8; PAGE_SIZE])],
     ) -> Result<u64> {
-        let tx_id = self.next_tx_id;
-        self.next_tx_id += 1;
-
-        let mut buffer = Vec::with_capacity(
-            (RECORD_HEADER_SIZE + CHECKSUM_SIZE) * 2
-                + pages.len() * (RECORD_HEADER_SIZE + 4 + PAGE_SIZE + CHECKSUM_SIZE),
-        );
-
-        let begin_lsn = self.alloc_lsn();
-        encode_record(&mut buffer, REC_BEGIN, begin_lsn, tx_id, &[]);
-
-        for &(page_id, data) in pages {
-            let lsn = self.alloc_lsn();
-            let mut payload = Vec::with_capacity(4 + PAGE_SIZE);
-            payload.extend_from_slice(&page_id.to_le_bytes());
-            payload.extend_from_slice(data);
-            encode_record(&mut buffer, REC_PAGE_IMAGE, lsn, tx_id, &payload);
-        }
-
-        let commit_lsn = self.alloc_lsn();
-        encode_record(&mut buffer, REC_COMMIT, commit_lsn, tx_id, &[]);
-
-        self.file.write_all(&buffer)?;
-        self.file.sync_data()?;
-        Ok(tx_id)
+        self.log_pages(pages, true)
     }
 
-    /// Registra un `BEGIN` + páginas sin `COMMIT` (útil para simular fallos a mitad de transacción en tests).
+    /// Registra un BEGIN sin COMMIT para simular un fallo a mitad de transacción.
     pub fn log_uncommitted_pages(&mut self, pages: &[(PageId, &[u8; PAGE_SIZE])]) -> Result<u64> {
+        self.log_pages(pages, false)
+    }
+
+    fn log_pages(&mut self, pages: &[(PageId, &[u8; PAGE_SIZE])], commit: bool) -> Result<u64> {
         let tx_id = self.next_tx_id;
         self.next_tx_id += 1;
 
-        let mut buffer = Vec::new();
-        let begin_lsn = self.alloc_lsn();
-        encode_record(&mut buffer, REC_BEGIN, begin_lsn, tx_id, &[]);
-
-        for &(page_id, data) in pages {
-            let lsn = self.alloc_lsn();
-            let mut payload = Vec::with_capacity(4 + PAGE_SIZE);
-            payload.extend_from_slice(&page_id.to_le_bytes());
-            payload.extend_from_slice(data);
-            encode_record(&mut buffer, REC_PAGE_IMAGE, lsn, tx_id, &payload);
+        // Escribir en lotes acotados sin duplicar toda la transacción en memoria.
+        const BATCH: usize = 16;
+        let mut buffer = Vec::with_capacity(
+            (RECORD_HEADER_SIZE + CHECKSUM_SIZE) * 2
+                + pages.len().min(BATCH) * (RECORD_HEADER_SIZE + 4 + PAGE_SIZE + CHECKSUM_SIZE),
+        );
+        encode_record(&mut buffer, REC_BEGIN, self.alloc_lsn(), tx_id, &[]);
+        let mut payload = [0u8; 4 + PAGE_SIZE];
+        for (i, &(page_id, data)) in pages.iter().enumerate() {
+            if i > 0 && i.is_multiple_of(BATCH) {
+                self.file.write_all(&buffer)?;
+                buffer.clear();
+            }
+            payload[..4].copy_from_slice(&page_id.to_le_bytes());
+            payload[4..].copy_from_slice(data);
+            encode_record(
+                &mut buffer,
+                REC_PAGE_IMAGE,
+                self.alloc_lsn(),
+                tx_id,
+                &payload,
+            );
         }
-
+        if commit {
+            encode_record(&mut buffer, REC_COMMIT, self.alloc_lsn(), tx_id, &[]);
+        }
         self.file.write_all(&buffer)?;
         self.file.sync_data()?;
         Ok(tx_id)
@@ -217,109 +206,50 @@ impl Wal {
     /// - Descarta transacciones sin `COMMIT` o con `ROLLBACK`.
     /// - Finalmente limpia el archivo `.wal` (*checkpoint*).
     pub fn recover_into_db_file(db_path: &Path, wal_path: &Path) -> Result<RecoveryReport> {
-        if !wal_path.exists() {
+        if !wal_path.try_exists()? {
             return Ok(RecoveryReport::default());
         }
+        let mut db_file = open_locked(db_path)?;
+        let (_, report) = Self::open_and_recover(&mut db_file, wal_path)?;
+        Ok(report)
+    }
 
-        let mut wal_file = OpenOptions::new().read(true).write(true).open(wal_path)?;
-        let len = wal_file.metadata()?.len() as usize;
-        if len == 0 {
-            write_wal_header(&mut wal_file)?;
-            wal_file.sync_data()?;
-            return Ok(RecoveryReport::default());
-        }
-        if len < WAL_HEADER_SIZE {
-            // Cabecera truncada en un archivo WAL recién creado antes de cualquier commit.
-            write_wal_header(&mut wal_file)?;
-            wal_file.set_len(WAL_HEADER_SIZE as u64)?;
-            wal_file.sync_data()?;
-            return Ok(RecoveryReport {
-                truncated_tail: true,
-                ..RecoveryReport::default()
-            });
-        }
-
-        validate_wal_header(&mut wal_file)?;
-        if len == WAL_HEADER_SIZE {
-            return Ok(RecoveryReport::default());
-        }
-
-        let mut raw = Vec::with_capacity(len - WAL_HEADER_SIZE);
-        wal_file.read_to_end(&mut raw)?;
-
-        let (records, truncated_tail) = decode_wal_records(&raw);
-
-        type PageImageEntry = (PageId, Box<[u8; PAGE_SIZE]>);
-        let mut pending_pages: HashMap<u64, Vec<PageImageEntry>> = HashMap::new();
-        let mut active_txs: HashSet<u64> = HashSet::new();
-        let mut committed_order: Vec<u64> = Vec::new();
-        let mut committed_set: HashSet<u64> = HashSet::new();
-
-        for rec in records {
-            match rec {
-                WalRecord::Begin { tx_id, .. } => {
-                    active_txs.insert(tx_id);
-                    pending_pages.entry(tx_id).or_default();
+    pub(crate) fn open_and_recover(
+        db_file: &mut File,
+        wal_path: &Path,
+    ) -> Result<(Self, RecoveryReport)> {
+        let mut file = open_locked(wal_path)?;
+        let len = file.metadata()?.len();
+        let mut report = RecoveryReport::default();
+        if len < WAL_HEADER_SIZE as u64 {
+            if len != 0 {
+                let mut prefix = [0u8; WAL_HEADER_SIZE];
+                let prefix = &mut prefix[..len as usize];
+                file.read_exact(prefix)?;
+                if !wal_header().starts_with(prefix) {
+                    return Err(DbError::CorruptData("prefijo WAL inválido".into()));
                 }
-                WalRecord::PageImage {
-                    tx_id,
-                    page_id,
-                    data,
-                    ..
-                } => {
-                    active_txs.insert(tx_id);
-                    pending_pages
-                        .entry(tx_id)
-                        .or_default()
-                        .push((page_id, data));
-                }
-                WalRecord::Commit { tx_id, .. } => {
-                    active_txs.remove(&tx_id);
-                    if committed_set.insert(tx_id) {
-                        committed_order.push(tx_id);
-                    }
-                }
-                WalRecord::Rollback { tx_id, .. } => {
-                    active_txs.remove(&tx_id);
-                    pending_pages.remove(&tx_id);
-                }
+                report.truncated_tail = true;
+            }
+            write_wal_header(&mut file)?;
+            file.sync_data()?;
+        } else {
+            validate_wal_header(&mut file)?;
+            if len > WAL_HEADER_SIZE as u64 {
+                report = replay(db_file, &mut file)?;
+                file.set_len(WAL_HEADER_SIZE as u64)?;
+                file.seek(SeekFrom::Start(WAL_HEADER_SIZE as u64))?;
+                file.sync_data()?;
             }
         }
-
-        let discarded_uncommitted_txs = active_txs.len();
-        let mut replayed_pages = 0usize;
-
-        if !committed_order.is_empty() {
-            let mut db_file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(db_path)?;
-
-            for &tx_id in &committed_order {
-                if let Some(images) = pending_pages.remove(&tx_id) {
-                    for (page_id, data) in images {
-                        let offset = u64::from(page_id) * PAGE_SIZE as u64;
-                        db_file.seek(SeekFrom::Start(offset))?;
-                        db_file.write_all(data.as_ref())?;
-                        replayed_pages += 1;
-                    }
-                }
-            }
-            db_file.sync_data()?;
-        }
-
-        // Checkpoint del WAL tras completar la recuperación.
-        wal_file.set_len(WAL_HEADER_SIZE as u64)?;
-        wal_file.sync_data()?;
-
-        Ok(RecoveryReport {
-            committed_txs: committed_order.len(),
-            replayed_pages,
-            discarded_uncommitted_txs,
-            truncated_tail,
-        })
+        Ok((
+            Self {
+                file,
+                next_lsn: 1,
+                next_tx_id: 1,
+            },
+            report,
+        ))
     }
 
     fn alloc_lsn(&mut self) -> u64 {
@@ -329,12 +259,16 @@ impl Wal {
     }
 }
 
-fn write_wal_header(file: &mut File) -> Result<()> {
-    file.seek(SeekFrom::Start(0))?;
+fn wal_header() -> [u8; WAL_HEADER_SIZE] {
     let mut header = [0u8; WAL_HEADER_SIZE];
     header[0..8].copy_from_slice(&WAL_MAGIC);
     header[8..12].copy_from_slice(&WAL_VERSION.to_le_bytes());
-    file.write_all(&header)?;
+    header
+}
+
+fn write_wal_header(file: &mut File) -> Result<()> {
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&wal_header())?;
     Ok(())
 }
 
@@ -368,69 +302,97 @@ fn encode_record(out: &mut Vec<u8>, rec_type: u8, lsn: u64, tx_id: u64, payload:
     out.extend_from_slice(&checksum.to_le_bytes());
 }
 
-fn decode_wal_records(raw: &[u8]) -> (Vec<WalRecord>, bool) {
-    let mut records = Vec::new();
-    let mut pos = 0;
-
-    while pos < raw.len() {
-        if raw.len() - pos < RECORD_HEADER_SIZE + CHECKSUM_SIZE {
-            return (records, true);
+fn replay(db: &mut File, file: &mut File) -> Result<RecoveryReport> {
+    type Images = Vec<(PageId, Box<[u8; PAGE_SIZE]>)>;
+    let mut pending: HashMap<u64, Images> = HashMap::new();
+    let mut report = RecoveryReport::default();
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut record = [0u8; RECORD_HEADER_SIZE + 4 + PAGE_SIZE + CHECKSUM_SIZE];
+    let mut remaining = reader
+        .get_ref()
+        .metadata()?
+        .len()
+        .saturating_sub(WAL_HEADER_SIZE as u64);
+    while remaining > 0 {
+        if remaining < (RECORD_HEADER_SIZE + CHECKSUM_SIZE) as u64 {
+            report.truncated_tail = true;
+            break;
         }
-
-        let rec_type = raw[pos];
-        let lsn = u64::from_le_bytes(raw[pos + 1..pos + 9].try_into().unwrap());
-        let tx_id = u64::from_le_bytes(raw[pos + 9..pos + 17].try_into().unwrap());
-        let payload_len = u32::from_le_bytes(raw[pos + 17..pos + 21].try_into().unwrap()) as usize;
-
-        let total_len = match RECORD_HEADER_SIZE
-            .checked_add(payload_len)
-            .and_then(|v| v.checked_add(CHECKSUM_SIZE))
-        {
-            Some(v) => v,
-            None => return (records, true),
+        reader.read_exact(&mut record[..RECORD_HEADER_SIZE])?;
+        let tx_id = u64::from_le_bytes(record[9..17].try_into().unwrap());
+        let size = u32::from_le_bytes(record[17..21].try_into().unwrap()) as usize;
+        let valid = match record[0] {
+            REC_BEGIN | REC_COMMIT | REC_ROLLBACK => size == 0,
+            REC_PAGE_IMAGE => size == 4 + PAGE_SIZE,
+            _ => false,
         };
-
-        if raw.len() - pos < total_len {
-            return (records, true);
+        if !valid || remaining < (RECORD_HEADER_SIZE + size + CHECKSUM_SIZE) as u64 {
+            report.truncated_tail = true;
+            break;
         }
-
-        let body_end = pos + RECORD_HEADER_SIZE + payload_len;
-        let expected_crc = u32::from_le_bytes(raw[body_end..body_end + 4].try_into().unwrap());
-        let actual_crc = crc32(&raw[pos..body_end]);
-        if actual_crc != expected_crc {
-            return (records, true);
+        let end = RECORD_HEADER_SIZE + size;
+        let total = end + CHECKSUM_SIZE;
+        reader.read_exact(&mut record[RECORD_HEADER_SIZE..total])?;
+        if crc32(&record[..end]) != u32::from_le_bytes(record[end..total].try_into().unwrap()) {
+            report.truncated_tail = true;
+            break;
         }
+        remaining -= total as u64;
 
-        let payload = &raw[pos + RECORD_HEADER_SIZE..body_end];
-        let parsed = match rec_type {
-            REC_BEGIN if payload.is_empty() => WalRecord::Begin { lsn, tx_id },
-            REC_COMMIT if payload.is_empty() => WalRecord::Commit { lsn, tx_id },
-            REC_ROLLBACK if payload.is_empty() => WalRecord::Rollback { lsn, tx_id },
-            REC_PAGE_IMAGE if payload.len() == 4 + PAGE_SIZE => {
-                let page_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
-                let mut data = Box::new([0u8; PAGE_SIZE]);
-                data.copy_from_slice(&payload[4..4 + PAGE_SIZE]);
-                WalRecord::PageImage {
-                    lsn,
-                    tx_id,
-                    page_id,
-                    data,
+        let invalid_tx =
+            || DbError::CorruptData(format!("secuencia WAL inválida para transacción {tx_id}"));
+        match record[0] {
+            REC_BEGIN => {
+                if pending.insert(tx_id, Vec::new()).is_some() {
+                    return Err(invalid_tx());
                 }
             }
-            _ => return (records, true),
-        };
-
-        records.push(parsed);
-        pos += total_len;
+            REC_PAGE_IMAGE => {
+                let pages = pending.get_mut(&tx_id).ok_or_else(invalid_tx)?;
+                let payload = &record[RECORD_HEADER_SIZE..end];
+                let id = u32::from_le_bytes(payload[..4].try_into().unwrap());
+                let mut data = Box::new([0; PAGE_SIZE]);
+                data.copy_from_slice(&payload[4..]);
+                pages.push((id, data));
+            }
+            REC_COMMIT => {
+                let pages = pending.remove(&tx_id).ok_or_else(invalid_tx)?;
+                // Una ampliación nunca debe dejar huecos sin imágenes de página.
+                let existing = db.metadata()?.len() / PAGE_SIZE as u64;
+                let added: HashSet<_> = pages
+                    .iter()
+                    .map(|(id, _)| u64::from(*id))
+                    .filter(|&id| id >= existing)
+                    .collect();
+                if added.iter().any(|&id| id >= existing + added.len() as u64) {
+                    return Err(DbError::CorruptData(
+                        "extensión de páginas WAL no contigua".into(),
+                    ));
+                }
+                for (id, data) in pages {
+                    db.seek(SeekFrom::Start(u64::from(id) * PAGE_SIZE as u64))?;
+                    db.write_all(data.as_ref())?;
+                    report.replayed_pages += 1;
+                }
+                report.committed_txs += 1;
+            }
+            REC_ROLLBACK => {
+                pending.remove(&tx_id).ok_or_else(invalid_tx)?;
+            }
+            _ => unreachable!(),
+        }
     }
-
-    (records, false)
+    if report.committed_txs != 0 {
+        db.sync_data()?;
+    }
+    report.discarded_uncommitted_txs = pending.len();
+    Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::fs::{self, OpenOptions};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);

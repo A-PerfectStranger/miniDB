@@ -288,6 +288,7 @@ fn csv_export_import_roundtrip_and_atomic_rollback_on_bad_row() {
     )
     .unwrap();
 
+    drop(repl);
     let mut repl2 = Repl::open(db_file.path()).unwrap();
     let script2 = format!(
         "CREATE TABLE atomic_t (id INT PRIMARY KEY, name TEXT, age INT, active BOOL);\n\
@@ -530,4 +531,87 @@ EXIT
     assert!(text.contains("\"id\": 1, \"name\": \"Laura\""), "{text}");
     assert!(text.contains("id,name\n1,Laura\n"), "{text}");
     assert!(text.contains("Time: "), "{text}");
+}
+
+#[test]
+fn csv_export_never_replaces_existing_data() {
+    use minidb::csv::export_table_to_csv;
+    let output = TempFile::new("safe_export", "csv");
+    let mut exec = Executor::new();
+    exec.execute_sql("CREATE TABLE t (id INT)").unwrap();
+    export_table_to_csv(exec.database_mut(), "t", output.path()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(output.path()).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+    fs::write(output.path(), "preserve").unwrap();
+    assert!(export_table_to_csv(exec.database_mut(), "t", output.path()).is_err());
+    assert_eq!(fs::read_to_string(output.path()).unwrap(), "preserve");
+}
+
+#[test]
+fn limits_apply_after_filtering_ordering_and_distinct() {
+    let mut exec = Executor::new();
+    exec.execute_sql_script(
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT);
+        INSERT INTO t VALUES (1, 7);
+        INSERT INTO t VALUES (2, 7);
+        INSERT INTO t VALUES (3, 8);",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT * FROM t LIMIT 0",
+        "SELECT COUNT(*) FROM t LIMIT 0",
+        "SELECT DISTINCT n FROM t LIMIT 0",
+        "SELECT id FROM t WHERE id > 0 LIMIT 0",
+    ] {
+        let ExecutionResult::QueryResult { rows, .. } = exec.execute_sql(sql).unwrap() else {
+            panic!()
+        };
+        assert!(rows.is_empty(), "{sql}");
+    }
+    for (sql, expected) in [
+        ("SELECT id FROM t WHERE n = 8 LIMIT 1", vec![3]),
+        ("SELECT id FROM t ORDER BY n DESC LIMIT 1", vec![3]),
+        ("SELECT DISTINCT n FROM t LIMIT 2", vec![7, 8]),
+        ("SELECT n FROM t WHERE id > 0 AND n = 8 LIMIT 1", vec![8]),
+    ] {
+        let ExecutionResult::QueryResult { rows, .. } = exec.execute_sql(sql).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            rows,
+            expected
+                .into_iter()
+                .map(|i| vec![Value::Int(i)])
+                .collect::<Vec<_>>(),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn rejects_excessive_sql_complexity_and_keeps_session_usable() {
+    let mut exec = Executor::new();
+    for sql in [
+        format!("{}SHOW TABLES", "EXPLAIN ".repeat(40)),
+        format!("SELECT * FROM t WHERE {}TRUE", "NOT ".repeat(150)),
+        format!("SELECT * FROM t WHERE {}TRUE", "FALSE OR ".repeat(150)),
+        format!(
+            "SELECT * FROM t WHERE {}TRUE{}",
+            "(".repeat(40),
+            ")".repeat(40)
+        ),
+        format!("SELECT {}a FROM t", "a,".repeat(8300)),
+    ] {
+        assert!(matches!(
+            exec.execute_sql(&sql),
+            Err(DbError::SyntaxError(_))
+        ));
+    }
+    exec.execute_sql("SHOW TABLES").unwrap();
 }

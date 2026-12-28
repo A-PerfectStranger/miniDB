@@ -151,6 +151,11 @@ impl Row {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut cursor = 0;
         let col_count = usize::from(read_u16_le(bytes, &mut cursor)?);
+        if col_count > bytes.len() - cursor {
+            return Err(DbError::CorruptData(
+                "cantidad de columnas inválida en fila".into(),
+            ));
+        }
         let mut values = Vec::with_capacity(col_count);
 
         for _ in 0..col_count {

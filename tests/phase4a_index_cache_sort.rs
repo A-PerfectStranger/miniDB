@@ -259,3 +259,55 @@ fn validates_index_and_order_by_errors() {
         Err(DbError::ExecutionError(_))
     ));
 }
+
+#[test]
+fn invalid_btree_structure_is_rejected_on_insert_and_inspection() {
+    use minidb::index::{BPlusTree, btree::PAGE_TYPE_BTREE_INTERNAL};
+    use minidb::storage::{Pager, RecordId};
+    let mut pager = Pager::in_memory();
+    let root = pager.allocate_page().unwrap();
+    let buf = pager.read_page_mut(root).unwrap().data_mut();
+    buf[0] = PAGE_TYPE_BTREE_INTERNAL;
+    buf[16..20].copy_from_slice(&root.to_le_bytes());
+    let rid = RecordId {
+        page_id: 1,
+        slot_id: 0,
+    };
+    assert!(BPlusTree::insert(&mut pager, root, 1, rid).is_err());
+    assert!(BPlusTree::collect_pages(&mut pager, root).is_err());
+    assert!(BPlusTree::render_ascii(&mut pager, root).is_err());
+}
+
+#[test]
+fn page_validation_rejects_overlapping_live_records() {
+    use minidb::storage::{PAGE_SIZE, SlottedPage};
+    let mut page = [0; PAGE_SIZE];
+    SlottedPage::init(&mut page);
+    SlottedPage::insert(&mut page, b"one").unwrap();
+    SlottedPage::insert(&mut page, b"two").unwrap();
+    SlottedPage::validate(&page).unwrap();
+    page.copy_within(16..20, 20);
+    assert!(SlottedPage::validate(&page).is_err());
+}
+
+#[test]
+fn sequential_limit_stops_reading_after_first_matching_page() {
+    let mut exec = Executor::new();
+    exec.execute_sql("CREATE TABLE t (id INT, body TEXT)")
+        .unwrap();
+    for id in 1..=4 {
+        exec.execute_sql(&format!(
+            "INSERT INTO t VALUES ({id}, '{}')",
+            "x".repeat(3000)
+        ))
+        .unwrap();
+    }
+    let before = exec.database().cache_stats();
+    exec.execute_sql("SELECT id FROM t WHERE id > 1 LIMIT 1")
+        .unwrap();
+    let after = exec.database().cache_stats();
+    assert_eq!(
+        (after.hits + after.misses) - (before.hits + before.misses),
+        2
+    );
+}

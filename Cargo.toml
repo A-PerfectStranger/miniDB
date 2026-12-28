@@ -2,6 +2,7 @@
 name = "minidb"
 version = "1.0.0"
 edition = "2024"
+rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/A-PerfectStranger/miniDB"
 description = "A zero-dependency relational database engine written from scratch in pure Rust with 4 KiB pages, on-disk B+ Trees, LRU buffer pool, WAL with CRC32 crash recovery, and live X-Ray inspection"

@@ -54,7 +54,7 @@ Modo Rayos X y utilidades (dot-commands):
   .mode tsv|table|json|csv       Cambia el formato de salida de SELECT
   .timer on|off                  Muestra el tiempo de ejecución por consulta
   .import <csv> <tabla>          Importa un archivo CSV de forma atómica
-  .export <tabla> <csv>          Exporta una tabla a formato CSV (RFC 4180)
+  .export <tabla> <csv>          Exporta una tabla a un archivo CSV nuevo
   .read <archivo.sql>            Ejecuta un script SQL completo desde disco
   .help                          Muestra esta ayuda
 

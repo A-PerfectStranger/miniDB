@@ -109,6 +109,37 @@ impl Executor {
 
     /// Ejecuta un [`Plan`] ya validado por el planificador.
     pub fn execute_plan(&mut self, plan: Plan) -> Result<ExecutionResult> {
+        // Una sentencia de escritura puede modificar varias páginas y varios índices.
+        // Mantenerlas juntas en el WAL incluso sin BEGIN explícito.
+        let auto_commit = !self.db.in_transaction()
+            && matches!(
+                plan,
+                Plan::CreateTable { .. }
+                    | Plan::CreateIndex { .. }
+                    | Plan::AlterTableAddColumn { .. }
+                    | Plan::Insert { .. }
+                    | Plan::Update { .. }
+                    | Plan::Delete { .. }
+                    | Plan::DropTable { .. }
+                    | Plan::DropIndex { .. }
+            );
+        if !auto_commit {
+            return self.execute_inner(plan);
+        }
+        self.db.begin_transaction()?;
+        match self.execute_inner(plan) {
+            Ok(result) => {
+                self.db.commit_transaction()?;
+                Ok(result)
+            }
+            Err(err) => {
+                self.db.rollback_transaction()?;
+                Err(err)
+            }
+        }
+    }
+
+    fn execute_inner(&mut self, plan: Plan) -> Result<ExecutionResult> {
         match plan {
             Plan::NoOp => Ok(ExecutionResult::Ok),
             Plan::CreateTable { name, columns } => {
@@ -140,8 +171,12 @@ impl Executor {
                             self.db.index_contains_key(root_page, *k)?
                         }
                         _ => {
-                            let existing = self.db.scan_table(&table_name)?;
-                            existing.iter().any(|(_, r)| &r.values[pk_idx] == pk_val)
+                            let mut found = false;
+                            self.db.visit_table(&table_name, |_, row| {
+                                found = &row.values[pk_idx] == pk_val;
+                                Ok(!found)
+                            })?;
+                            found
                         }
                     };
                     if duplicate {
@@ -159,11 +194,10 @@ impl Executor {
                 filter,
                 primary_key_col,
             } => {
-                let scanned = self.db.scan_table(&table_name)?;
                 let mut updates = Vec::new();
                 let mut surviving_pks: HashSet<Value> = HashSet::new();
 
-                for (rid, row) in scanned {
+                self.db.visit_table(&table_name, |rid, row| {
                     let matches = match &filter {
                         Some(expr) => eval_predicate(expr, &row)?,
                         None => true,
@@ -177,7 +211,8 @@ impl Executor {
                     } else if let Some(pk_idx) = primary_key_col {
                         surviving_pks.insert(row.values[pk_idx].clone());
                     }
-                }
+                    Ok(true)
+                })?;
 
                 if let Some(pk_idx) = primary_key_col {
                     for (_, _, new_row) in &updates {
@@ -210,7 +245,16 @@ impl Executor {
                 order_by,
                 limit,
             } => {
-                let mut rows = self.execute_scan(input)?;
+                let scan_limit = if order_by.is_none() && !distinct {
+                    limit
+                } else {
+                    None
+                };
+                let mut rows = if limit == Some(0) {
+                    Vec::new()
+                } else {
+                    self.execute_scan(input, scan_limit)?
+                };
                 if let Some(ord) = order_by {
                     rows.sort_by(|a, b| {
                         compare_for_sort(
@@ -223,15 +267,24 @@ impl Executor {
 
                 let columns: Vec<String> =
                     projection.iter().map(|(_, name)| name.clone()).collect();
-                let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+                let prefix = projection.iter().enumerate().all(|(i, (idx, _))| *idx == i);
+                let mut out_rows: Vec<Vec<Value>> =
+                    Vec::with_capacity(rows.len().min(limit.unwrap_or(usize::MAX)));
                 let mut seen: Option<HashSet<Vec<Value>>> =
                     if distinct { Some(HashSet::new()) } else { None };
 
-                for row in rows {
-                    let projected: Vec<Value> = projection
-                        .iter()
-                        .map(|(idx, _)| row.values[*idx].clone())
-                        .collect();
+                for mut row in rows {
+                    let projected = if prefix {
+                        row.values.truncate(projection.len());
+                        row.values
+                    } else if projection.len() == 1 {
+                        vec![row.values.swap_remove(projection[0].0)]
+                    } else {
+                        projection
+                            .iter()
+                            .map(|(idx, _)| row.values[*idx].clone())
+                            .collect()
+                    };
                     if let Some(ref mut set) = seen
                         && !set.insert(projected.clone())
                     {
@@ -256,13 +309,12 @@ impl Executor {
                 order_by,
                 limit,
             } => {
-                let rows = self.execute_scan(input)?;
+                let rows = self.execute_scan(input, None)?;
                 execute_aggregate(rows, group_by, items, having, order_by, limit)
             }
             Plan::Delete { table_name, filter } => {
-                let scanned = self.db.scan_table(&table_name)?;
                 let mut to_delete = Vec::new();
-                for (rid, row) in scanned {
+                self.db.visit_table(&table_name, |rid, row| {
                     let matches = match &filter {
                         Some(expr) => eval_predicate(expr, &row)?,
                         None => true,
@@ -270,7 +322,8 @@ impl Executor {
                     if matches {
                         to_delete.push(rid);
                     }
-                }
+                    Ok(true)
+                })?;
                 let deleted = self.db.delete_rows(&table_name, &to_delete)?;
                 Ok(ExecutionResult::RowsAffected(deleted))
             }
@@ -299,11 +352,20 @@ impl Executor {
         }
     }
 
-    fn execute_scan(&mut self, scan: ScanPlan) -> Result<Vec<Row>> {
+    fn execute_scan(&mut self, scan: ScanPlan, limit: Option<usize>) -> Result<Vec<Row>> {
         match scan {
             ScanPlan::SeqScan { table_name, filter } => {
-                let candidates = self.db.scan_table(&table_name)?;
-                filter_rows(candidates.into_iter().map(|(_, r)| r), filter.as_ref())
+                let mut rows = Vec::new();
+                self.db.visit_table(&table_name, |_, row| {
+                    if let Some(expr) = &filter
+                        && !eval_predicate(expr, &row)?
+                    {
+                        return Ok(true);
+                    }
+                    rows.push(row);
+                    Ok(Some(rows.len()) != limit)
+                })?;
+                Ok(rows)
             }
             ScanPlan::IndexScan {
                 table_name,

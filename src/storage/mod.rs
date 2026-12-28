@@ -248,6 +248,14 @@ impl Database {
         self.tables.scan_table(&mut self.pager, table_name)
     }
 
+    pub(crate) fn visit_table(
+        &mut self,
+        table_name: &str,
+        visit: impl FnMut(RecordId, Row) -> Result<bool>,
+    ) -> Result<()> {
+        self.tables.visit_table(&mut self.pager, table_name, visit)
+    }
+
     pub fn count_rows(&mut self, table_name: &str) -> Result<u64> {
         self.tables.count_rows(&mut self.pager, table_name)
     }
