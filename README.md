@@ -1,12 +1,22 @@
-# miniDB
+<div align="center">
+
+<pre>
+             _       _ ____  ____&#32;&#32;
+ _ __ ___   (_)_ __ (_)  _ \| __ )&#32;
+| '_ ` _ \  | | '_ \| | | | |  _ \&#32;
+| | | | | | | | | | | | |_| | |_) |
+|_| |_| |_| |_|_| |_|_|____/|____/&#32;
+</pre>
 
 [Español](README.es.md) · [Architecture](docs/architecture.md) · [Releases](https://github.com/A-PerfectStranger/miniDB/releases) · [MIT license](LICENSE)
 
 [![CI](https://github.com/A-PerfectStranger/miniDB/actions/workflows/ci.yml/badge.svg)](https://github.com/A-PerfectStranger/miniDB/actions/workflows/ci.yml)
 
+</div>
+
 **Run a SQL query, inspect its plan, then look inside the index it used.** miniDB is a local relational database and interactive shell built with the Rust standard library. Use it to study how a query turns into reads and writes on 4 KiB pages.
 
-![Terminal session showing SQL queries and miniDB's X-Ray tools](docs/demo.gif)
+![miniDB displays the users table, compares SeqScan and IndexScan, and shows the age index keys](docs/demo.gif)
 
 ## Try it from source
 
