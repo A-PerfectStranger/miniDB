@@ -33,5 +33,5 @@ flowchart TD
 
 - [x] **Fase 1 — Base de datos en memoria**: REPL interactivo con `SET`, `GET`, `DELETE`, `EXIT` sobre `HashMap`.
 - [x] **Fase 2 — Persistencia**: `Pager` de páginas de tamaño fijo (4 KiB), *Slotted Pages* con compactación, serialización binaria Little-Endian y persistencia en archivo `.db` (`minidb database.db`).
-- [ ] **Fase 3 — SQL propio**: `Lexer`, `Parser` (AST), `CREATE TABLE`, `INSERT`, `SELECT ... WHERE`, y formato tabular en la salida.
+- [x] **Fase 3 — SQL propio**: `Lexer`, `Parser` (AST), `Planner`, `CREATE TABLE`, `INSERT INTO`, `SELECT ... WHERE`, `DELETE FROM`, `DROP TABLE`, `SHOW TABLES` y persistencia tabular en catálogo + páginas.
 - [ ] **Fase 4 — Optimización y durabilidad**: índices B+ Tree, caché de páginas (buffer pool LRU), ordenamiento (`ORDER BY`), transacciones, WAL y recuperación tras fallos, benchmarks.

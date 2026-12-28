@@ -32,7 +32,7 @@ const DB_HEADER_SIZE: usize = 28;
 /// - `12..16`: `page_size` (`u32`)
 /// - `16..20`: `page_count` (`u32`, incluye la página 0)
 /// - `20..24`: `first_data_page` (`u32`, `0` si aún no hay páginas de datos KV)
-/// - `24..28`: `catalog_page` (`u32`, reservado para el catálogo de tablas SQL en Fase 3)
+/// - `24..28`: `catalog_page` (`u32`, `0` si aún no hay catálogo de tablas SQL)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DbHeader {
     pub version: u32,
@@ -163,7 +163,14 @@ struct CachedPage {
     dirty: bool,
 }
 
-/// Gestor de páginas de tamaño fijo sobre un archivo en disco.
+#[derive(Debug)]
+enum PagerBackend {
+    File(File),
+    /// Modo `:memory:` — usa exactamente las mismas páginas de 4 KiB sin archivo en disco.
+    Memory,
+}
+
+/// Gestor de páginas de tamaño fijo sobre un archivo en disco o en memoria.
 ///
 /// Responsabilidades:
 /// - Traducir `PageId` a desplazamiento en disco (`page_id * PAGE_SIZE`).
@@ -173,12 +180,35 @@ struct CachedPage {
 /// - Garantizar persistencia con `File::sync_data()`.
 #[derive(Debug)]
 pub struct Pager {
-    file: File,
+    backend: PagerBackend,
     header: DbHeader,
     pages: HashMap<PageId, CachedPage>,
 }
 
 impl Pager {
+    /// Crea un `Pager` completamente en memoria (sin archivo en disco).
+    ///
+    /// Permite que el modo temporal (`minidb` sin argumentos) comparta el mismo
+    /// motor de páginas, *Slotted Pages*, catálogo y tablas que el modo en disco.
+    pub fn in_memory() -> Self {
+        let header = DbHeader::new();
+        let mut page0 = Page::zeroed(0);
+        header.write_to_page(page0.data_mut());
+        let mut pages = HashMap::new();
+        pages.insert(
+            0,
+            CachedPage {
+                page: page0,
+                dirty: false,
+            },
+        );
+        Self {
+            backend: PagerBackend::Memory,
+            header,
+            pages,
+        }
+    }
+
     /// Abre un archivo `.db` existente o crea e inicializa uno nuevo si no existe.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let mut file = OpenOptions::new()
@@ -234,7 +264,7 @@ impl Pager {
         };
 
         Ok(Self {
-            file,
+            backend: PagerBackend::File(file),
             header,
             pages,
         })
@@ -271,7 +301,7 @@ impl Pager {
         self.sync_header_into_page0()
     }
 
-    /// Actualiza el puntero `catalog_page` (usado a partir de la Fase 3).
+    /// Actualiza el puntero `catalog_page` en la cabecera y marca la página 0 como sucia.
     pub fn set_catalog_page(&mut self, page_id: PageId) -> Result<()> {
         if page_id != 0 && page_id >= self.header.page_count {
             return Err(DbError::CorruptData(format!(
@@ -319,6 +349,7 @@ impl Pager {
     }
 
     /// Escribe en disco todas las páginas marcadas como `dirty` y ejecuta `sync_data()`.
+    /// En modo en memoria, simplemente limpia las banderas `dirty`.
     pub fn flush_all(&mut self) -> Result<()> {
         let mut dirty_ids: Vec<PageId> = self
             .pages
@@ -330,24 +361,35 @@ impl Pager {
             return Ok(());
         }
 
-        // Escribir en orden creciente de PageId favorece escrituras secuenciales
-        // y asegura que las páginas nuevas existan antes de actualizar la cabecera
-        // si luego ordenamos página 0 al final.
-        dirty_ids.sort_unstable();
-        let has_page0 = dirty_ids.first() == Some(&0);
-        for &id in dirty_ids.iter().filter(|&&id| id != 0) {
-            let entry = self.pages.get_mut(&id).expect("página dirty existe");
-            write_raw_page(&mut self.file, id, entry.page.data())?;
-            entry.dirty = false;
-        }
-        if has_page0 {
-            let entry = self.pages.get_mut(&0).expect("página 0 existe");
-            write_raw_page(&mut self.file, 0, entry.page.data())?;
-            entry.dirty = false;
-        }
+        match &mut self.backend {
+            PagerBackend::Memory => {
+                for id in dirty_ids {
+                    if let Some(entry) = self.pages.get_mut(&id) {
+                        entry.dirty = false;
+                    }
+                }
+                Ok(())
+            }
+            PagerBackend::File(file) => {
+                // Escribir primero páginas de datos en orden creciente y al final
+                // la página 0 (cabecera) para minimizar inconsistencias si hay un corte.
+                dirty_ids.sort_unstable();
+                let has_page0 = dirty_ids.first() == Some(&0);
+                for &id in dirty_ids.iter().filter(|&&id| id != 0) {
+                    let entry = self.pages.get_mut(&id).expect("página dirty existe");
+                    write_raw_page(file, id, entry.page.data())?;
+                    entry.dirty = false;
+                }
+                if has_page0 {
+                    let entry = self.pages.get_mut(&0).expect("página 0 existe");
+                    write_raw_page(file, 0, entry.page.data())?;
+                    entry.dirty = false;
+                }
 
-        self.file.sync_data()?;
-        Ok(())
+                file.sync_data()?;
+                Ok(())
+            }
+        }
     }
 
     fn ensure_loaded(&mut self, page_id: PageId) -> Result<()> {
@@ -358,8 +400,17 @@ impl Pager {
             )));
         }
         if !self.pages.contains_key(&page_id) {
-            let page = read_raw_page(&mut self.file, page_id)?;
-            self.pages.insert(page_id, CachedPage { page, dirty: false });
+            match &mut self.backend {
+                PagerBackend::File(file) => {
+                    let page = read_raw_page(file, page_id)?;
+                    self.pages.insert(page_id, CachedPage { page, dirty: false });
+                }
+                PagerBackend::Memory => {
+                    return Err(DbError::CorruptData(format!(
+                        "página en memoria inexistente: {page_id}"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -402,6 +453,19 @@ mod tests {
             "minidb_pager_{label}_{}_{id}.db",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn in_memory_pager_allocates_and_tracks_dirty_pages() {
+        let mut pager = Pager::in_memory();
+        assert_eq!(pager.page_count(), 1);
+        let p1 = pager.allocate_page().unwrap();
+        assert_eq!(p1, 1);
+        pager.read_page_mut(p1).unwrap().data_mut()[0] = 42;
+        assert_eq!(pager.dirty_page_count(), 2);
+        pager.flush_all().unwrap();
+        assert_eq!(pager.dirty_page_count(), 0);
+        assert_eq!(pager.read_page(p1).unwrap().data()[0], 42);
     }
 
     #[test]

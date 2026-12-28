@@ -2,18 +2,20 @@ pub mod disk_kv;
 pub mod pager;
 pub mod row;
 pub mod slotted_page;
+pub mod table;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::error::Result;
+use crate::error::{DbError, Result};
 
 pub use disk_kv::DiskKvStore;
 pub use pager::{DbHeader, PAGE_SIZE, Page, PageId, Pager};
-pub use row::KvRecord;
-pub use slotted_page::{MAX_RECORD_SIZE, RecordId, SlottedPage};
+pub use row::{KvRecord, Row, Value};
+pub use slotted_page::{MAX_RECORD_SIZE, RecordId, SLOT_SIZE, SlottedPage};
+pub use table::{ColumnSchema, TableSchema, TableStore};
 
-/// Almacén clave-valor completamente en memoria (usado cuando `minidb` se abre sin archivo).
+/// Almacén clave-valor simple en memoria (Fase 1).
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     data: HashMap<String, String>,
@@ -54,66 +56,195 @@ impl MemoryStore {
     }
 }
 
-/// Fachada unificada de almacenamiento: soporta modo en memoria y modo persistente en disco.
+/// Motor de almacenamiento unificado de `miniDB`.
 ///
-/// Usar un `enum` en lugar de un trait object (`Box<dyn ...>`) nos da despacho
-/// estático sin costo en tiempo de ejecución ni indirecciones innecesarias.
+/// Un único [`Pager`] administra de forma segura tanto las páginas de datos KV
+/// (Fases 1–2, comenzando en `header.first_data_page`) como el catálogo y las
+/// tablas SQL (Fase 3+, comenzando en `header.catalog_page`) dentro del mismo
+/// archivo `.db` o en modo `:memory:`.
 #[derive(Debug)]
-pub enum KvStore {
-    Memory(MemoryStore),
-    Disk(DiskKvStore),
+pub struct Database {
+    pager: Pager,
+    kv_index: HashMap<String, RecordId>,
+    kv_page_chain: Vec<PageId>,
+    tables: TableStore,
 }
 
-impl Default for KvStore {
+impl Default for Database {
     fn default() -> Self {
         Self::in_memory()
     }
 }
 
-impl KvStore {
-    /// Crea un almacén temporal en memoria.
+impl Database {
+    /// Crea una base de datos completa en memoria (usa el mismo motor de páginas de 4 KiB).
     pub fn in_memory() -> Self {
-        Self::Memory(MemoryStore::new())
+        Self {
+            pager: Pager::in_memory(),
+            kv_index: HashMap::new(),
+            kv_page_chain: Vec::new(),
+            tables: TableStore::default(),
+        }
     }
 
-    /// Abre o crea un almacén persistente respaldado por un archivo `.db`.
+    /// Abre una base de datos persistente existente o crea una nueva en `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self::Disk(DiskKvStore::open(path)?))
+        let mut pager = Pager::open(path)?;
+
+        // Cargar cadena KV (si existe)
+        let mut kv_index = HashMap::new();
+        let mut kv_page_chain = Vec::new();
+        let mut visited = HashSet::new();
+        let mut current = pager.header().first_data_page;
+
+        while current != 0 {
+            if !visited.insert(current) {
+                return Err(DbError::CorruptData(format!(
+                    "ciclo detectado en la cadena de páginas KV en la página {current}"
+                )));
+            }
+            let page = pager.read_page(current)?;
+            SlottedPage::validate(page.data())?;
+            for (slot_id, raw) in SlottedPage::live_records(page.data())? {
+                let record = KvRecord::decode(raw)?;
+                let rid = RecordId {
+                    page_id: current,
+                    slot_id,
+                };
+                if kv_index.insert(record.key.clone(), rid).is_some() {
+                    return Err(DbError::CorruptData(format!(
+                        "clave KV duplicada en disco: '{}'",
+                        record.key
+                    )));
+                }
+            }
+            let next = SlottedPage::next_page(page.data());
+            kv_page_chain.push(current);
+            current = next;
+        }
+
+        // Cargar catálogo y tablas SQL (si existen)
+        let tables = TableStore::load(&mut pager)?;
+
+        Ok(Self {
+            pager,
+            kv_index,
+            kv_page_chain,
+            tables,
+        })
     }
 
-    pub fn set(&mut self, key: String, value: String) -> Result<Option<String>> {
-        match self {
-            Self::Memory(mem) => Ok(mem.set(key, value)),
-            Self::Disk(disk) => disk.set(key, value),
+    // --- Operaciones KV (Fases 1 y 2) ---
+
+    pub fn kv_set(&mut self, key: String, value: String) -> Result<Option<String>> {
+        let encoded = KvRecord::new(key.clone(), value).encode();
+        if encoded.len() > MAX_RECORD_SIZE {
+            return Err(DbError::RecordTooLarge {
+                size: encoded.len(),
+                max: MAX_RECORD_SIZE,
+            });
         }
+
+        if let Some(&old_rid) = self.kv_index.get(&key) {
+            let old_val = self.read_kv_value(old_rid)?;
+            let updated_in_place = {
+                let page = self.pager.read_page_mut(old_rid.page_id)?;
+                SlottedPage::update(page.data_mut(), old_rid.slot_id, &encoded)?
+            };
+            if !updated_in_place {
+                let new_rid = table::insert_into_page_chain(
+                    &mut self.pager,
+                    &mut self.kv_page_chain,
+                    &encoded,
+                    |p, first_id| p.set_first_data_page(first_id),
+                )?;
+                {
+                    let old_page = self.pager.read_page_mut(old_rid.page_id)?;
+                    SlottedPage::delete(old_page.data_mut(), old_rid.slot_id);
+                }
+                self.kv_index.insert(key, new_rid);
+            }
+            self.pager.flush_all()?;
+            return Ok(Some(old_val));
+        }
+
+        let rid = table::insert_into_page_chain(
+            &mut self.pager,
+            &mut self.kv_page_chain,
+            &encoded,
+            |p, first_id| p.set_first_data_page(first_id),
+        )?;
+        self.kv_index.insert(key, rid);
+        self.pager.flush_all()?;
+        Ok(None)
     }
 
-    pub fn get(&mut self, key: &str) -> Result<Option<String>> {
-        match self {
-            Self::Memory(mem) => Ok(mem.get(key).map(ToOwned::to_owned)),
-            Self::Disk(disk) => disk.get(key),
-        }
+    pub fn kv_get(&mut self, key: &str) -> Result<Option<String>> {
+        let Some(&rid) = self.kv_index.get(key) else {
+            return Ok(None);
+        };
+        Ok(Some(self.read_kv_value(rid)?))
     }
 
-    pub fn delete(&mut self, key: &str) -> Result<bool> {
-        match self {
-            Self::Memory(mem) => Ok(mem.delete(key)),
-            Self::Disk(disk) => disk.delete(key),
+    pub fn kv_delete(&mut self, key: &str) -> Result<bool> {
+        let Some(rid) = self.kv_index.remove(key) else {
+            return Ok(false);
+        };
+        {
+            let page = self.pager.read_page_mut(rid.page_id)?;
+            SlottedPage::delete(page.data_mut(), rid.slot_id);
         }
+        self.pager.flush_all()?;
+        Ok(true)
     }
 
-    pub fn len(&self) -> usize {
-        match self {
-            Self::Memory(mem) => mem.len(),
-            Self::Disk(disk) => disk.len(),
-        }
+    pub fn kv_len(&self) -> usize {
+        self.kv_index.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        match self {
-            Self::Memory(mem) => mem.is_empty(),
-            Self::Disk(disk) => disk.is_empty(),
-        }
+    fn read_kv_value(&mut self, rid: RecordId) -> Result<String> {
+        let page = self.pager.read_page(rid.page_id)?;
+        let raw = SlottedPage::get(page.data(), rid.slot_id)?.ok_or_else(|| {
+            DbError::CorruptData(format!(
+                "el índice KV apunta a la ranura vacía ({}, {})",
+                rid.page_id, rid.slot_id
+            ))
+        })?;
+        Ok(KvRecord::decode(raw)?.value)
+    }
+
+    // --- Operaciones SQL Relacionales (Fase 3) ---
+
+    pub fn catalog(&self) -> &TableStore {
+        &self.tables
+    }
+
+    pub fn create_table(&mut self, name: String, columns: Vec<ColumnSchema>) -> Result<()> {
+        self.tables.create_table(&mut self.pager, name, columns)
+    }
+
+    pub fn drop_table(&mut self, table_name: &str) -> Result<()> {
+        self.tables.drop_table(&mut self.pager, table_name)
+    }
+
+    pub fn insert_row(&mut self, table_name: &str, row: &Row) -> Result<RecordId> {
+        self.tables.insert_row(&mut self.pager, table_name, row)
+    }
+
+    pub fn scan_table(&mut self, table_name: &str) -> Result<Vec<(RecordId, Row)>> {
+        self.tables.scan_table(&mut self.pager, table_name)
+    }
+
+    pub fn delete_rows(&mut self, table_name: &str, rids: &[RecordId]) -> Result<usize> {
+        self.tables.delete_rows(&mut self.pager, table_name, rids)
+    }
+
+    pub fn table_names(&self) -> Vec<String> {
+        self.tables.table_names()
+    }
+
+    pub fn page_count(&self) -> u32 {
+        self.pager.page_count()
     }
 }
 

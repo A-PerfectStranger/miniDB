@@ -10,10 +10,12 @@ pub type Result<T> = std::result::Result<T, DbError>;
 /// y permite que el REPL informe problemas sin cerrarse inesperadamente.
 #[derive(Debug)]
 pub enum DbError {
-    /// El comando existe, pero sus argumentos no cumplen la sintaxis esperada.
+    /// El comando o consulta SQL no cumple la gramática esperada.
     SyntaxError(String),
     /// El usuario ingresó un comando que miniDB no reconoce.
     UnknownCommand(String),
+    /// Error semántico o de ejecución (tabla inexistente, columna desconocida, tipos incompatibles).
+    ExecutionError(String),
     /// El archivo de base de datos o una de sus páginas tiene formato inválido o corrupto.
     CorruptData(String),
     /// Un registro excede el tamaño máximo que cabe en una sola página.
@@ -27,6 +29,7 @@ impl fmt::Display for DbError {
         match self {
             DbError::SyntaxError(msg) => write!(f, "error de sintaxis: {msg}"),
             DbError::UnknownCommand(cmd) => write!(f, "comando desconocido: '{cmd}'"),
+            DbError::ExecutionError(msg) => write!(f, "error de ejecución: {msg}"),
             DbError::CorruptData(msg) => write!(f, "datos corruptos: {msg}"),
             DbError::RecordTooLarge { size, max } => {
                 write!(
