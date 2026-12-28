@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # One-command installer for miniDB
-# Usage: curl -fsSL https://raw.githubusercontent.com/A-PerfectStranger/miniDB/main/install.sh | sh
+# Review this file before running it with sh install.sh.
 
 set -eu
 
@@ -34,6 +34,10 @@ esac
 TARGET="${TARGET_ARCH}-${PLATFORM}"
 TAG="${MINIDB_VERSION:-latest}"
 
+case "$TAG" in
+  *[!A-Za-z0-9._-]*|.|..) echo "Invalid release tag" >&2; exit 1 ;;
+esac
+
 if [ "$TAG" = "latest" ]; then
   URL="https://github.com/${REPO}/releases/latest/download/${BIN_NAME}-${TARGET}.tar.gz"
 else
@@ -43,29 +47,41 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+ARCHIVE="${TMP_DIR}/${BIN_NAME}.tar.gz"
 echo "Downloading miniDB for ${TARGET}..."
-if curl -fsSL "$URL" -o "${TMP_DIR}/${BIN_NAME}.tar.gz"; then
-  tar -xzf "${TMP_DIR}/${BIN_NAME}.tar.gz" -C "$TMP_DIR"
-  mkdir -p "$INSTALL_DIR"
-  install -m 755 "${TMP_DIR}/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
-  echo ""
-  echo "Successfully installed miniDB to ${INSTALL_DIR}/${BIN_NAME}"
-  case ":${PATH}:" in
-    *":${INSTALL_DIR}:"*) ;;
-    *)
-      echo "Add it to your PATH:"
-      echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
-      ;;
-  esac
-  echo "Run: minidb database.db"
-else
-  echo "Prebuilt binary not found for ${TARGET} at ${URL}."
-  if command -v cargo >/dev/null 2>&1; then
-    echo "Falling back to Cargo build from source..."
-    cargo install --git "https://github.com/${REPO}" --locked
-  else
-    echo "Please install Rust (https://rustup.rs) and run:"
-    echo "  cargo install --git https://github.com/${REPO}"
-    exit 1
-  fi
+curl --proto '=https' --proto-redir '=https' -fsSL "$URL" -o "$ARCHIVE"
+
+# A digest from an independent channel can be pinned with MINIDB_SHA256.
+EXPECTED="${MINIDB_SHA256:-}"
+if [ -z "$EXPECTED" ]; then
+  curl --proto '=https' --proto-redir '=https' -fsSL "${URL}.sha256" -o "$ARCHIVE.sha256"
+  EXPECTED="$(awk 'NR == 1 {print $1; exit}' "$ARCHIVE.sha256")"
 fi
+
+case "$EXPECTED" in
+  *[!0-9a-fA-F]*) echo "Invalid SHA-256 digest" >&2; exit 1 ;;
+esac
+if [ "${#EXPECTED}" -ne 64 ]; then
+  echo "Invalid SHA-256 digest" >&2
+  exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL="$(sha256sum < "$ARCHIVE")"
+else
+  ACTUAL="$(shasum -a 256 < "$ARCHIVE")"
+fi
+if [ "${ACTUAL%% *}" != "$(printf '%s' "$EXPECTED" | tr 'A-F' 'a-f')" ]; then
+  echo "SHA-256 mismatch. Installation aborted." >&2
+  exit 1
+fi
+
+# Copy only the executable contents, ignoring archive paths and permissions.
+tar -xOzf "$ARCHIVE" "$BIN_NAME" > "$TMP_DIR/$BIN_NAME"
+test -s "$TMP_DIR/$BIN_NAME"
+mkdir -p "$INSTALL_DIR"
+install -m 755 "$TMP_DIR/$BIN_NAME" "$INSTALL_DIR/$BIN_NAME"
+echo "Installed miniDB to $INSTALL_DIR/$BIN_NAME"
+case ":${PATH}:" in
+  *":${INSTALL_DIR}:"*) ;;
+  *) echo "Add $INSTALL_DIR to your PATH to run minidb." ;;
+esac

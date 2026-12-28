@@ -1,6 +1,6 @@
 # miniDB Architecture
 
-`miniDB` is a single-file, zero-dependency relational database engine written in pure Rust (`std` only). Every subsystem—from the SQL tokenizer to the 4 KiB page manager, on-disk B+ Trees, LRU buffer pool, and CRC32 Write-Ahead Log—is implemented from scratch.
+`miniDB` is a local, zero-dependency relational database engine written in pure Rust (`std` only). Every subsystem—from the SQL tokenizer to the 4 KiB page manager, on-disk B+ Trees, LRU buffer pool, and CRC32 Write-Ahead Log—is implemented from scratch.
 
 ---
 
@@ -67,12 +67,15 @@ Variable-length rows and catalog entries are stored using a PostgreSQL/SQLite-st
 - **Fanout per 4 KiB page**:
   - **Leaf node**: up to **291** entries + doubly linked `prev_leaf` / `next_leaf` pointers for range scans (`BETWEEN`, `>`, `<`, `>=`, `<=`).
   - **Internal node**: up to **226** separator keys (**227** child page pointers). A height-3 tree can address **15M+ rows** in 3 page reads.
-- **Zero-Allocation Search**: `find_leaf_page` and `search_range_limited` perform binary search directly over raw `&[u8; 4096]` page slices in the LRU buffer pool without heap allocations, with early-exit `LIMIT` pushdown.
+- **Search and insertion** use binary search on raw page slices. A leaf with free space shifts only the entries after the insertion point. The usual insertion path decodes the parent into vectors only when a child splits. Range scans collect matching record IDs and can stop at a compatible `LIMIT`.
 
-### 4. Buffer Pool LRU & NO-STEAL Transactions
+### 4. Buffer pool and transactions
 
-- **Bounded LRU Cache**: Tracks access recency (`last_used` logical clock) and cache metrics (`hits`, `misses`, `evictions`, `dirty_evictions`). Page 0 remains pinned.
-- **NO-STEAL Policy**: While inside an explicit `BEGIN ...` transaction, dirty pages are never evicted to `.db` and `flush_all()` defers disk writes until `COMMIT`. `ROLLBACK` simply discards uncommitted dirty pages and reloads metadata from the clean snapshot.
+The pager tracks recency, hits, misses and evictions. Page 0 stays pinned. During a transaction, modified pages remain resident until commit or rollback (NO-STEAL). The cache can grow beyond its configured target of 64 pages by default. Size batches for available memory.
+
+The SQL executor wraps individual writes outside `BEGIN` in an implicit transaction. A multi-row update therefore writes one WAL transaction. On an execution error before commit, the executor rolls back the implicit transaction and reloads the catalog. Within an explicit transaction, the caller controls rollback.
+
+Sequential scans pass one decoded row at a time to a visitor. The executor can stop after enough rows match if a later sort, grouping or duplicate removal does not need the other rows. CSV export also consumes rows incrementally. Result sets, joins and aggregates may still require substantial memory.
 
 ### 5. Write-Ahead Log (`.db.wal`) & Crash Recovery
 
@@ -84,7 +87,9 @@ Record:            type u8 | lsn u64 | tx_id u64 | payload_len u32 | payload | c
 ```
 
 - **Checksums**: Every record ends with a pure-Rust **IEEE 802.3 CRC32** checksum (`0xEDB88320`) to detect torn writes or bit flips.
-- **REDO Recovery**: On `Database::open`, `Wal::recover_into_db_file` verifies every record's CRC32, ignores any truncated/corrupt tail, replays all `PageImage`s of transactions with a valid `COMMIT` into `.db`, discards uncommitted transactions, calls `sync_data()`, and checkpoints the WAL.
+- **Writing** uses batches of up to 16 page images. The WAL is synchronized after the commit record and before the database pages are written. After synchronizing the database, the pager truncates the log to its header.
+- **Recovery** holds exclusive locks on the database and WAL. `Wal::open_and_recover` reads records incrementally, retaining images for pending transactions. It checks record size, checksum, transaction sequence and contiguous file growth. A truncated or checksum-invalid tail ends replay. Valid commits are applied and synchronized before checkpointing. Uncommitted images are discarded. CRC32 provides no protection against deliberate edits.
+
 
 ---
 
@@ -94,6 +99,7 @@ Record:            type u8 | lsn u64 | tx_id u64 | payload_len u32 | payload | c
 src/
 ├── main.rs                 # CLI: interactive REPL & direct .sql script execution
 ├── lib.rs                  # Public library crate
+├── files.rs                # Private file creation and exclusive locks
 ├── error.rs                # Structured DbError enum
 ├── repl.rs                 # Multiline REPL, dot-commands, output modes & timer
 ├── command.rs              # Phase 1–2 KV command parser
