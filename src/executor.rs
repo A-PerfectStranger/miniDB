@@ -92,6 +92,23 @@ impl Executor {
         self.execute_plan(plan)
     }
 
+    /// Ejecuta un script SQL con múltiples sentencias separadas por `;` (respetando
+    /// cadenas `'...'` y comentarios `-- ...`). Se detiene ante el primer error.
+    pub fn execute_sql_script(&mut self, script: &str) -> Result<Vec<ExecutionResult>> {
+        let statements = split_sql_statements(script)?;
+        let mut results = Vec::with_capacity(statements.len());
+        for stmt in statements {
+            results.push(self.execute_sql(&stmt)?);
+        }
+        Ok(results)
+    }
+
+    /// Lee y ejecuta un archivo `.sql` desde disco.
+    pub fn execute_sql_file(&mut self, path: impl AsRef<Path>) -> Result<Vec<ExecutionResult>> {
+        let content = std::fs::read_to_string(path)?;
+        self.execute_sql_script(&content)
+    }
+
     /// Ejecuta un [`Plan`] ya validado por el planificador.
     pub fn execute_plan(&mut self, plan: Plan) -> Result<ExecutionResult> {
         match plan {
@@ -590,6 +607,84 @@ fn compare_values(left: &Value, op: BinaryOp, right: &Value) -> Result<Value> {
         BinaryOp::And | BinaryOp::Or => unreachable!(),
     };
     Ok(Value::Bool(matched))
+}
+
+/// Divide un script `.sql` en sentencias individuales separadas por `;`,
+/// ignorando puntos y coma dentro de cadenas `'...'` y comentarios `-- ...`.
+pub fn split_sql_statements(script: &str) -> Result<Vec<String>> {
+    let bytes = script.as_bytes();
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut i = 0;
+    let mut in_string = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\'' {
+                current.push('\'');
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'\'' {
+                    current.push('\'');
+                    i += 1;
+                } else {
+                    in_string = false;
+                }
+            } else {
+                let ch = script[i..].chars().next().unwrap();
+                current.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+
+        // Saltar comentarios SQL `-- ... \n`
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'\n' {
+                current.push('\n');
+                i += 1;
+            }
+            continue;
+        }
+
+        if b == b'\'' {
+            in_string = true;
+            current.push('\'');
+            i += 1;
+            continue;
+        }
+
+        if b == b';' {
+            let trimmed = current.trim();
+            if !trimmed.is_empty() {
+                statements.push(format!("{trimmed};"));
+            }
+            current.clear();
+            i += 1;
+            continue;
+        }
+
+        let ch = script[i..].chars().next().unwrap();
+        current.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if in_string {
+        return Err(DbError::SyntaxError(
+            "cadena de texto sin cerrar en el script SQL".into(),
+        ));
+    }
+
+    let trailing = current.trim();
+    if !trailing.is_empty() {
+        statements.push(trailing.to_string());
+    }
+
+    Ok(statements)
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@
 - **SQL relacional completo**: `CREATE TABLE`, `CREATE INDEX`, `INSERT`, `UPDATE`, `DELETE`, `SELECT`, `WHERE` con `AND`/`OR`/`NOT`/paréntesis, `INNER JOIN` (**Hash Join** `O(N + M)`), `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, `GROUP BY`, `ORDER BY`, `LIMIT`, `EXPLAIN`, `SHOW TABLES`, `DROP TABLE`.
 - **Durabilidad real y transacciones**: `BEGIN` / `COMMIT` / `ROLLBACK` con política **NO-STEAL**, Write-Ahead Log (`.wal`) protegido con checksums **CRC32 IEEE 802.3** y recuperación automática *REDO* tras fallos.
 - **CSV atómico**: `.import` y `.export` compatibles con RFC 4180 (envueltos automáticamente en una transacción para carga rápida y todo-o-nada).
-- **Súper probado**: 65 pruebas automatizadas (unitarias, integración multi-proceso, *splits* profundos de B+ Tree, desalojos LRU, recuperación tras fallos simulados y `clippy -D warnings`).
+- **Súper probado**: 66 pruebas automatizadas (unitarias, integración multi-proceso, *splits* profundos de B+ Tree, desalojos LRU, recuperación tras fallos simulados y `clippy -D warnings`).
 
 ---
 
@@ -44,8 +44,13 @@ Requiere Rust (edición 2024).
 # Abrir o crear una base de datos persistente en disco
 cargo run -- database.db
 
-# O abrir en modo temporal :memory:
+# Ejecutar un archivo .sql directamente (sin prompts interactivos)
+cargo run -- database.db schema.sql
+cargo run -- database.db -f queries.sql
+
+# O abrir en modo temporal :memory: (o correr un .sql efímero)
 cargo run
+cargo run -- demo.sql
 ```
 
 ### 1. SQL básico y persistencia
@@ -150,6 +155,8 @@ OK (3 filas exportadas a 'usuarios.csv')
 
 minidb > .import usuarios.csv backup_users
 OK (3 filas importadas en 'backup_users')
+
+minidb > .read consultas.sql
 ```
 
 ---
@@ -204,7 +211,7 @@ miniDB/
 │       └── wal.rs              # Write-Ahead Log con CRC32 propio y recuperación REDO
 ├── examples/
 │   └── benchmark.rs            # Benchmarks puros en Rust
-├── tests/                      # 65 pruebas (unitarias + integración por fases)
+├── tests/                      # 66 pruebas (unitarias + integración por fases)
 └── docs/
     └── architecture.md         # Documentación detallada de diseño por fases
 ```

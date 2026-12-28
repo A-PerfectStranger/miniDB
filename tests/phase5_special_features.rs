@@ -286,3 +286,75 @@ fn csv_export_import_roundtrip_and_atomic_rollback_on_bad_row() {
     assert!(text2.contains("Error: error de ejecución: CSV línea 3"), "{text2}");
     assert!(text2.contains("COUNT(*)\n0\n"), "{text2}");
 }
+
+#[test]
+fn sql_script_file_works_via_cli_and_repl_read() {
+    let db_file = TempFile::new("sql_script_db", "db");
+    let setup_sql = TempFile::new("setup", "sql");
+    let query_sql = TempFile::new("query", "sql");
+    let bad_sql = TempFile::new("bad", "sql");
+
+    fs::write(
+        setup_sql.path(),
+        "\
+-- Script inicial con comentarios y punto y coma dentro de texto
+CREATE TABLE books (
+    id INT PRIMARY KEY,
+    title TEXT,
+    pages INT
+);
+INSERT INTO books VALUES (1, 'Rust; Sistemas', 500);
+INSERT INTO books VALUES (2, 'Bases de Datos', 320);
+",
+    )
+    .unwrap();
+
+    fs::write(
+        query_sql.path(),
+        "SELECT id, title FROM books WHERE pages > 400;\n",
+    )
+    .unwrap();
+
+    fs::write(bad_sql.path(), "SELECT * FROM tabla_inexistente;\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_minidb");
+
+    // 1. Ejecutar `minidb database.db setup.sql` desde CLI
+    let run1 = std::process::Command::new(bin)
+        .arg(db_file.path())
+        .arg(setup_sql.path())
+        .output()
+        .expect("ejecutar setup.sql");
+    assert!(
+        run1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+
+    // 2. Ejecutar `minidb database.db -f query.sql` en un segundo proceso (sin prompts!)
+    let run2 = std::process::Command::new(bin)
+        .arg(db_file.path())
+        .arg("-f")
+        .arg(query_sql.path())
+        .output()
+        .expect("ejecutar query.sql");
+    assert!(run2.status.success());
+    let stdout2 = String::from_utf8(run2.stdout).unwrap();
+    assert_eq!(stdout2, "id\ttitle\n1\tRust; Sistemas\n");
+
+    // 3. Script con error debe salir con código distinto de 0
+    let run_bad = std::process::Command::new(bin)
+        .arg(db_file.path())
+        .arg(bad_sql.path())
+        .output()
+        .expect("ejecutar bad.sql");
+    assert!(!run_bad.status.success());
+
+    // 4. Comando `.read` dentro del REPL
+    let mut repl = Repl::open(db_file.path()).unwrap();
+    let script = format!(".read {}\nEXIT\n", query_sql.path().to_str().unwrap());
+    let mut out = Vec::new();
+    repl.run(Cursor::new(script.as_bytes()), &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("id\ttitle\n1\tRust; Sistemas\n"), "{text}");
+}

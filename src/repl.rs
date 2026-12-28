@@ -32,6 +32,7 @@ Modo Rayos X y utilidades (dot-commands):
   .stats                    Estadísticas de almacenamiento y Buffer Pool LRU
   .import <csv> <tabla>     Importa un archivo CSV de forma atómica
   .export <tabla> <csv>     Exporta una tabla a formato CSV (RFC 4180)
+  .read <archivo.sql>       Ejecuta un script SQL completo desde disco
   .help                     Muestra esta ayuda
 
 Comandos KV (Fases 1–2):
@@ -197,58 +198,79 @@ impl Repl {
                 };
                 Ok(format!("OK ({count} {label} a '{}')", parts[2]))
             }
+            ".read" => {
+                if parts.len() != 2 {
+                    return Err(DbError::SyntaxError(
+                        "uso: .read <archivo.sql>".into(),
+                    ));
+                }
+                let results = self.executor.execute_sql_file(parts[1])?;
+                let mut buf = Vec::new();
+                for res in results {
+                    write_execution_result(&mut buf, Ok(res))?;
+                }
+                Ok(String::from_utf8_lossy(&buf).trim_end().to_string())
+            }
             other => Err(DbError::UnknownCommand(other.to_string())),
         }
     }
 
     fn write_result<W: Write>(&self, writer: &mut W, res: Result<ExecutionResult>) -> Result<()> {
-        match res {
-            Ok(ExecutionResult::Ok) => writeln!(writer, "OK")?,
-            Ok(ExecutionResult::Value(Some(val))) => writeln!(writer, "{val}")?,
-            Ok(ExecutionResult::Value(None)) => writeln!(writer, "(nil)")?,
-            Ok(ExecutionResult::Deleted(_)) => writeln!(writer, "OK")?,
-            Ok(ExecutionResult::RowsAffected(n)) => {
-                let label = if n == 1 {
-                    "fila eliminada"
-                } else {
-                    "filas eliminadas"
-                };
-                writeln!(writer, "OK ({n} {label})")?;
-            }
-            Ok(ExecutionResult::RowsUpdated(n)) => {
-                let label = if n == 1 {
-                    "fila actualizada"
-                } else {
-                    "filas actualizadas"
-                };
-                writeln!(writer, "OK ({n} {label})")?;
-            }
-            Ok(ExecutionResult::TableList(tables)) => {
-                if tables.is_empty() {
-                    writeln!(writer, "(sin tablas)")?;
-                } else {
-                    for name in tables {
-                        writeln!(writer, "{name}")?;
-                    }
-                }
-            }
-            Ok(ExecutionResult::QueryResult { columns, rows }) => {
-                writeln!(writer, "{}", columns.join("\t"))?;
-                if rows.is_empty() {
-                    writeln!(writer, "(0 filas)")?;
-                } else {
-                    for row in rows {
-                        let formatted: Vec<String> = row.iter().map(ToString::to_string).collect();
-                        writeln!(writer, "{}", formatted.join("\t"))?;
-                    }
-                }
-            }
-            Ok(ExecutionResult::Explain(desc)) => writeln!(writer, "{desc}")?,
-            Ok(ExecutionResult::NoOp) | Ok(ExecutionResult::Exit) => {}
-            Err(err) => writeln!(writer, "Error: {err}")?,
-        }
-        Ok(())
+        write_execution_result(writer, res)
     }
+}
+
+/// Formatea un [`ExecutionResult`] (o error) hacia cualquier destino `Write`.
+pub fn write_execution_result<W: Write>(
+    writer: &mut W,
+    res: Result<ExecutionResult>,
+) -> Result<()> {
+    match res {
+        Ok(ExecutionResult::Ok) => writeln!(writer, "OK")?,
+        Ok(ExecutionResult::Value(Some(val))) => writeln!(writer, "{val}")?,
+        Ok(ExecutionResult::Value(None)) => writeln!(writer, "(nil)")?,
+        Ok(ExecutionResult::Deleted(_)) => writeln!(writer, "OK")?,
+        Ok(ExecutionResult::RowsAffected(n)) => {
+            let label = if n == 1 {
+                "fila eliminada"
+            } else {
+                "filas eliminadas"
+            };
+            writeln!(writer, "OK ({n} {label})")?;
+        }
+        Ok(ExecutionResult::RowsUpdated(n)) => {
+            let label = if n == 1 {
+                "fila actualizada"
+            } else {
+                "filas actualizadas"
+            };
+            writeln!(writer, "OK ({n} {label})")?;
+        }
+        Ok(ExecutionResult::TableList(tables)) => {
+            if tables.is_empty() {
+                writeln!(writer, "(sin tablas)")?;
+            } else {
+                for name in tables {
+                    writeln!(writer, "{name}")?;
+                }
+            }
+        }
+        Ok(ExecutionResult::QueryResult { columns, rows }) => {
+            writeln!(writer, "{}", columns.join("\t"))?;
+            if rows.is_empty() {
+                writeln!(writer, "(0 filas)")?;
+            } else {
+                for row in rows {
+                    let formatted: Vec<String> = row.iter().map(ToString::to_string).collect();
+                    writeln!(writer, "{}", formatted.join("\t"))?;
+                }
+            }
+        }
+        Ok(ExecutionResult::Explain(desc)) => writeln!(writer, "{desc}")?,
+        Ok(ExecutionResult::NoOp) | Ok(ExecutionResult::Exit) => {}
+        Err(err) => writeln!(writer, "Error: {err}")?,
+    }
+    Ok(())
 }
 
 /// Detecta si una línea inicia una consulta SQL (y la distingue de `DELETE <clave>` KV).
