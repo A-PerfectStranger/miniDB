@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use crate::error::{DbError, Result};
 use crate::index::KeyRange;
@@ -17,6 +17,12 @@ pub enum BoundExpr {
         expr: Box<BoundExpr>,
         negated: bool,
     },
+    Between {
+        expr: Box<BoundExpr>,
+        low: Box<BoundExpr>,
+        high: Box<BoundExpr>,
+        negated: bool,
+    },
     UnaryNot(Box<BoundExpr>),
     Binary {
         left: Box<BoundExpr>,
@@ -33,6 +39,12 @@ pub enum BoundHavingExpr {
     Literal(Value),
     IsNull {
         expr: Box<BoundHavingExpr>,
+        negated: bool,
+    },
+    Between {
+        expr: Box<BoundHavingExpr>,
+        low: Box<BoundHavingExpr>,
+        high: Box<BoundHavingExpr>,
         negated: bool,
     },
     UnaryNot(Box<BoundHavingExpr>),
@@ -199,6 +211,7 @@ pub enum Plan {
     },
     Aggregate {
         input: ScanPlan,
+        distinct: bool,
         group_by: Option<(usize, String)>,
         items: Vec<BoundAggItem>,
         having: Option<BoundHavingExpr>,
@@ -252,6 +265,7 @@ impl Plan {
             }
             Plan::Aggregate {
                 input,
+                distinct,
                 group_by,
                 having,
                 order_by,
@@ -265,6 +279,9 @@ impl Plan {
                 }
                 if having.is_some() {
                     parts.push("Having".into());
+                }
+                if *distinct {
+                    parts.push("Distinct".into());
                 }
                 if let Some(ord) = order_by {
                     let dir = if ord.ascending { "ASC" } else { "DESC" };
@@ -716,12 +733,13 @@ impl Planner {
 
         let left_schema = require_table(catalog, &table)?;
 
-        // Ruta ultra-rápida O(páginas): `SELECT COUNT(*) FROM tabla;` sin filtro, JOIN ni HAVING.
+        // Ruta ultra-rápida O(páginas): `SELECT COUNT(*) FROM tabla;` sin filtro, JOIN, HAVING ni ORDER BY.
         if join.is_none()
             && limit != Some(0)
             && filter.is_none()
             && group_by.is_none()
             && having.is_none()
+            && order_by.is_none()
             && items.len() == 1
             && matches!(items[0], SelectItem::Aggregate(AggFunc::CountStar))
         {
@@ -766,20 +784,45 @@ impl Planner {
                 let qschema = QuerySchema::from_join(left_schema, right_schema);
                 let left_len = left_schema.columns.len();
 
-                let (idx_a, name_a, _) = qschema.resolve(&join_clause.left)?;
-                let (idx_b, name_b, _) = qschema.resolve(&join_clause.right)?;
+                let (idx_a, name_a, col_a) = qschema.resolve(&join_clause.left)?;
+                let (idx_b, name_b, col_b) = qschema.resolve(&join_clause.right)?;
 
-                let (left_key_col, right_key_col, left_col_name, right_col_name) =
-                    if idx_a < left_len && idx_b >= left_len {
-                        (idx_a, idx_b - left_len, name_a, name_b)
-                    } else if idx_b < left_len && idx_a >= left_len {
-                        (idx_b, idx_a - left_len, name_b, name_a)
-                    } else {
-                        return Err(DbError::ExecutionError(
-                            "la condición ON del JOIN debe comparar una columna de cada tabla"
-                                .into(),
-                        ));
-                    };
+                let (
+                    left_key_col,
+                    right_key_col,
+                    left_col_name,
+                    right_col_name,
+                    left_type,
+                    right_type,
+                ) = if idx_a < left_len && idx_b >= left_len {
+                    (
+                        idx_a,
+                        idx_b - left_len,
+                        name_a,
+                        name_b,
+                        col_a.data_type,
+                        col_b.data_type,
+                    )
+                } else if idx_b < left_len && idx_a >= left_len {
+                    (
+                        idx_b,
+                        idx_a - left_len,
+                        name_b,
+                        name_a,
+                        col_b.data_type,
+                        col_a.data_type,
+                    )
+                } else {
+                    return Err(DbError::ExecutionError(
+                        "la condición ON del JOIN debe comparar una columna de cada tabla".into(),
+                    ));
+                };
+
+                if left_type != right_type {
+                    return Err(DbError::ExecutionError(format!(
+                        "tipos incompatibles en la condición ON del JOIN: '{left_col_name}' ({left_type:?}) y '{right_col_name}' ({right_type:?})"
+                    )));
+                }
 
                 let bound_filter = filter.map(|e| bind_expr(e, &qschema)).transpose()?;
                 let scan = ScanPlan::HashJoin {
@@ -879,6 +922,7 @@ impl Planner {
 
             return Ok(Plan::Aggregate {
                 input: scan_plan,
+                distinct,
                 group_by: bound_group_by,
                 items: agg_items,
                 having: bound_having,
@@ -984,6 +1028,17 @@ fn bind_having_expr(
             expr: Box::new(bind_having_expr(*expr, qschema, group_by_col)?),
             negated,
         }),
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Ok(BoundHavingExpr::Between {
+            expr: Box::new(bind_having_expr(*expr, qschema, group_by_col)?),
+            low: Box::new(bind_having_expr(*low, qschema, group_by_col)?),
+            high: Box::new(bind_having_expr(*high, qschema, group_by_col)?),
+            negated,
+        }),
         Expr::UnaryNot(inner) => Ok(BoundHavingExpr::UnaryNot(Box::new(bind_having_expr(
             *inner,
             qschema,
@@ -1047,8 +1102,36 @@ fn choose_best_index<'a>(
     let mut conjuncts = Vec::new();
     collect_and_conjuncts(filter, &mut conjuncts);
 
-    let mut bounds_by_col: HashMap<usize, (KeyRange, usize)> = HashMap::new();
+    let mut bounds_by_col: BTreeMap<usize, (KeyRange, usize)> = BTreeMap::new();
     for expr in &conjuncts {
+        if let BoundExpr::Between {
+            expr: inner,
+            low,
+            high,
+            negated: false,
+        } = expr
+            && let (
+                BoundExpr::Column(col_idx),
+                BoundExpr::Literal(Value::Int(lo)),
+                BoundExpr::Literal(Value::Int(hi)),
+            ) = (inner.as_ref(), low.as_ref(), high.as_ref())
+        {
+            if schema.find_index_for_column(*col_idx).is_none() {
+                continue;
+            }
+            let entry = bounds_by_col.entry(*col_idx).or_insert((
+                KeyRange {
+                    min: None,
+                    max: None,
+                },
+                0,
+            ));
+            tighten_min(&mut entry.0, *lo, true);
+            tighten_max(&mut entry.0, *hi, true);
+            entry.1 += 1;
+            continue;
+        }
+
         let Some((col_idx, op, val)) = extract_int_comparison(expr) else {
             continue;
         };
@@ -1072,8 +1155,15 @@ fn choose_best_index<'a>(
             continue;
         }
         let idx_schema = schema.find_index_for_column(col_idx)?;
+        let is_pk = schema.columns[col_idx].primary_key;
         let priority = match (range.min, range.max) {
-            (Some((lo, true)), Some((hi, true))) if lo == hi => 3,
+            (Some((lo, true)), Some((hi, true))) if lo == hi => {
+                if is_pk {
+                    4
+                } else {
+                    3
+                }
+            }
             (Some(_), Some(_)) => 2,
             _ => 1,
         };
@@ -1194,6 +1284,17 @@ fn bind_expr(expr: Expr, qschema: &QuerySchema<'_>) -> Result<BoundExpr> {
         ))),
         Expr::IsNull { expr, negated } => Ok(BoundExpr::IsNull {
             expr: Box::new(bind_expr(*expr, qschema)?),
+            negated,
+        }),
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Ok(BoundExpr::Between {
+            expr: Box::new(bind_expr(*expr, qschema)?),
+            low: Box::new(bind_expr(*low, qschema)?),
+            high: Box::new(bind_expr(*high, qschema)?),
             negated,
         }),
         Expr::UnaryNot(inner) => Ok(BoundExpr::UnaryNot(Box::new(bind_expr(*inner, qschema)?))),

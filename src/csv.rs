@@ -68,7 +68,8 @@ pub fn import_csv_into_table(
         .clone();
 
     let content = fs::read_to_string(csv_path)?;
-    let records = parse_csv(&content)?;
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
+    let records = parse_csv(content)?;
     if records.is_empty() {
         return Ok(0);
     }
@@ -143,8 +144,9 @@ pub fn import_csv_into_table(
         }
     }
 
-    if managed_tx {
-        db.commit_transaction()?;
+    if managed_tx && let Err(err) = db.commit_transaction() {
+        let _ = db.rollback_transaction();
+        return Err(err);
     }
 
     Ok(parsed_rows.len())
@@ -178,7 +180,7 @@ fn parse_csv_value(
     }
 }
 
-fn escape_csv_field(field: &str) -> String {
+pub(crate) fn escape_csv_field(field: &str) -> String {
     if field.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", field.replace('"', "\"\""))
     } else {
@@ -223,17 +225,13 @@ pub fn parse_csv(input: &str) -> Result<Vec<Vec<String>>> {
                 if chars.peek() == Some(&'\n') {
                     chars.next();
                 }
-                if !current_row.is_empty() || field_started || !field.is_empty() {
-                    current_row.push(std::mem::take(&mut field));
-                    rows.push(std::mem::take(&mut current_row));
-                }
+                current_row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut current_row));
                 field_started = false;
             }
             '\n' => {
-                if !current_row.is_empty() || field_started || !field.is_empty() {
-                    current_row.push(std::mem::take(&mut field));
-                    rows.push(std::mem::take(&mut current_row));
-                }
+                current_row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut current_row));
                 field_started = false;
             }
             other => {

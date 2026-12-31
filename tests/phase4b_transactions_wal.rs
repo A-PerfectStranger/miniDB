@@ -386,3 +386,111 @@ fn database_and_wal_are_private_and_reject_links() {
     symlink(&wal, wal_path_for(alias.path())).unwrap();
     assert!(Executor::open(alias.path()).is_err());
 }
+
+#[test]
+fn failed_commit_preserves_transaction_allows_rollback_and_recovers_later_commits() {
+    let db = TempDbFile::new("failed_commit");
+    let wal_path = wal_path_for(db.path());
+
+    {
+        let mut exec = Executor::open(db.path()).unwrap();
+        exec.execute_sql("CREATE TABLE logs (id INT PRIMARY KEY, body TEXT);")
+            .unwrap();
+        exec.execute_sql("INSERT INTO logs VALUES (1, 'initial');")
+            .unwrap();
+
+        // 1. Transacción explícita con >16 páginas sucias: falla tras escribir el primer lote en `.wal`.
+        exec.execute_sql("BEGIN;").unwrap();
+        let big = "x".repeat(3000);
+        for id in 2..=22 {
+            exec.execute_sql(&format!("INSERT INTO logs VALUES ({id}, '{big}');"))
+                .unwrap();
+        }
+        exec.database_mut()
+            .fail_next_wal_write_after_batches_for_test(1);
+        assert!(matches!(exec.execute_sql("COMMIT;"), Err(DbError::Io(_))));
+
+        // La transacción sigue activa (no se marcó false prematuramente) y el `.wal` se truncó limpio.
+        assert!(exec.database().in_transaction());
+        assert_eq!(fs::metadata(&wal_path).unwrap().len(), 12);
+
+        // ROLLBACK debe aceptarse y restaurar el estado previo confirmado.
+        exec.execute_sql("ROLLBACK;").unwrap();
+        assert!(!exec.database().in_transaction());
+        assert_eq!(
+            exec.execute_sql("SELECT id, body FROM logs ORDER BY id ASC;")
+                .unwrap(),
+            ExecutionResult::QueryResult {
+                columns: vec!["id".into(), "body".into()],
+                rows: vec![vec![Value::Int(1), Value::Text("initial".into())]],
+            }
+        );
+
+        // 2. Fallo de COMMIT en auto-commit debe hacer ROLLBACK automático sin dejar datos sucios visibles.
+        exec.database_mut()
+            .fail_next_wal_write_after_batches_for_test(0);
+        assert!(matches!(
+            exec.execute_sql("INSERT INTO logs VALUES (99, 'ghost');"),
+            Err(DbError::Io(_))
+        ));
+        assert!(!exec.database().in_transaction());
+        assert_eq!(
+            exec.execute_sql("SELECT id FROM logs ORDER BY id ASC;")
+                .unwrap(),
+            ExecutionResult::QueryResult {
+                columns: vec!["id".into()],
+                rows: vec![vec![Value::Int(1)]],
+            }
+        );
+
+        // 3. Una transacción posterior confirmada en WAL debe recuperarse intacta al reabrir.
+        exec.execute_sql("BEGIN;").unwrap();
+        exec.execute_sql("INSERT INTO logs VALUES (2, 'recovered');")
+            .unwrap();
+        exec.database_mut()
+            .commit_to_wal_only_for_crash_test()
+            .unwrap();
+    }
+
+    {
+        let mut reopened = Executor::open(db.path()).unwrap();
+        let report = reopened.database().last_recovery();
+        assert_eq!(report.committed_txs, 1);
+        assert!(!report.truncated_tail);
+        assert_eq!(
+            reopened
+                .execute_sql("SELECT id, body FROM logs ORDER BY id ASC;")
+                .unwrap(),
+            ExecutionResult::QueryResult {
+                columns: vec!["id".into(), "body".into()],
+                rows: vec![
+                    vec![Value::Int(1), Value::Text("initial".into())],
+                    vec![Value::Int(2), Value::Text("recovered".into())],
+                ],
+            }
+        );
+    }
+}
+
+#[test]
+fn kv_set_and_kv_delete_rollback_cleanly_on_commit_failure() {
+    use minidb::storage::Database;
+
+    let db_file = TempDbFile::new("kv_tx_fail");
+    let mut db = Database::open(db_file.path()).unwrap();
+    db.kv_set("k1".into(), "v1".into()).unwrap();
+
+    db.fail_next_wal_write_after_batches_for_test(0);
+    assert!(matches!(
+        db.kv_set("k2".into(), "v2".into()),
+        Err(DbError::Io(_))
+    ));
+    assert!(!db.in_transaction());
+    assert_eq!(db.kv_get("k2").unwrap(), None);
+    assert_eq!(db.kv_get("k1").unwrap().as_deref(), Some("v1"));
+
+    db.fail_next_wal_write_after_batches_for_test(0);
+    assert!(matches!(db.kv_delete("k1"), Err(DbError::Io(_))));
+    assert!(!db.in_transaction());
+    assert_eq!(db.kv_get("k1").unwrap().as_deref(), Some("v1"));
+}

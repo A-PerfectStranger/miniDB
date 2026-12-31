@@ -182,19 +182,68 @@ impl TableSchema {
     }
 }
 
+/// Cadena ordenada de *Slotted Pages* con pista de espacio máximo insertable por página.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PageChain {
+    pages: Vec<PageId>,
+    /// Máximo tamaño de registro (`encoded.len()`) insertable en cada página (paralelo a `pages`).
+    free_space: Vec<u16>,
+}
+
+impl PageChain {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn as_slice(&self) -> &[PageId] {
+        &self.pages
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub(crate) fn last(&self) -> Option<PageId> {
+        self.pages.last().copied()
+    }
+
+    pub(crate) fn push(&mut self, page_id: PageId, free_hint: u16) {
+        self.pages.push(page_id);
+        self.free_space.push(free_hint);
+    }
+
+    pub(crate) fn update_hint(&mut self, page_id: PageId, free_hint: u16) {
+        if let Some(pos) = self.pages.iter().rposition(|&p| p == page_id) {
+            self.free_space[pos] = free_hint;
+        }
+    }
+}
+
+/// Calcula el tamaño máximo exacto de un registro insertable en una *Slotted Page*.
+pub(crate) fn max_insertable_bytes(data: &[u8; crate::storage::pager::PAGE_SIZE]) -> u16 {
+    let free = SlottedPage::reclaimable_free_space(data);
+    let has_tombstone = SlottedPage::live_count(data) < SlottedPage::slot_count(data);
+    let cap = if has_tombstone {
+        free
+    } else {
+        free.saturating_sub(SLOT_SIZE)
+    };
+    cap as u16
+}
+
 #[derive(Debug, Clone)]
 struct TableEntry {
     schema: TableSchema,
     /// Ranura exacta dentro de las páginas de catálogo donde vive este esquema.
     catalog_rid: RecordId,
-    /// Cadena ordenada de páginas de datos que pertenecen a esta tabla.
-    page_chain: Vec<PageId>,
+    /// Cadena ordenada de páginas de datos que pertenecen a esta tabla con pistas de espacio libre.
+    page_chain: PageChain,
 }
 
 /// Catálogo y gestor de tablas relacionales persistido sobre [`Pager`], [`SlottedPage`] y [`BPlusTree`].
 #[derive(Debug, Default)]
 pub struct TableStore {
-    catalog_pages: Vec<PageId>,
+    catalog_pages: PageChain,
     /// Mapa `nombre_en_minúsculas -> TableEntry`.
     tables: HashMap<String, TableEntry>,
 }
@@ -202,7 +251,7 @@ pub struct TableStore {
 impl TableStore {
     /// Carga todas las tablas, sus cadenas de páginas y metadatos de índices desde disco.
     pub fn load(pager: &mut Pager) -> Result<Self> {
-        let mut catalog_pages = Vec::new();
+        let mut catalog_pages = PageChain::new();
         let mut tables = HashMap::new();
         let mut visited_catalog = HashSet::new();
 
@@ -214,18 +263,19 @@ impl TableStore {
                 )));
             }
 
-            let raw_schemas: Vec<(u16, TableSchema)> = {
+            let (raw_schemas, next, cat_hint) = {
                 let page = pager.read_page(current)?;
-                SlottedPage::validate(page.data())?;
-                SlottedPage::live_records(page.data())?
+                let data = page.data();
+                SlottedPage::validate(data)?;
+                let schemas = SlottedPage::live_records(data)?
                     .into_iter()
                     .map(|(slot_id, bytes)| Ok((slot_id, TableSchema::decode(bytes)?)))
-                    .collect::<Result<Vec<_>>>()?
-            };
-
-            let next = {
-                let page = pager.read_page(current)?;
-                SlottedPage::next_page(page.data())
+                    .collect::<Result<Vec<_>>>()?;
+                (
+                    schemas,
+                    SlottedPage::next_page(data),
+                    max_insertable_bytes(data),
+                )
             };
 
             for (slot_id, schema) in raw_schemas {
@@ -250,7 +300,7 @@ impl TableStore {
                 );
             }
 
-            catalog_pages.push(current);
+            catalog_pages.push(current, cat_hint);
             current = next;
         }
 
@@ -333,7 +383,7 @@ impl TableStore {
             TableEntry {
                 schema,
                 catalog_rid,
-                page_chain: Vec::new(),
+                page_chain: PageChain::new(),
             },
         );
         pager.flush_all()?;
@@ -392,22 +442,35 @@ impl TableStore {
         Ok(())
     }
 
-    /// Elimina una tabla del catálogo y limpia sus páginas de datos.
+    /// Elimina una tabla del catálogo, borra a ceros y libera todas sus páginas de datos e índices.
     pub fn drop_table(&mut self, pager: &mut Pager, table_name: &str) -> Result<()> {
         let key = table_name.to_ascii_lowercase();
-        let entry = self
-            .tables
-            .remove(&key)
-            .ok_or_else(|| DbError::ExecutionError(format!("la tabla '{table_name}' no existe")))?;
+        let index_roots: Vec<PageId> = {
+            let entry = self.tables.get(&key).ok_or_else(|| {
+                DbError::ExecutionError(format!("la tabla '{table_name}' no existe"))
+            })?;
+            entry.schema.indexes.iter().map(|i| i.root_page).collect()
+        };
 
-        {
-            let cat_page = pager.read_page_mut(entry.catalog_rid.page_id)?;
-            SlottedPage::delete(cat_page.data_mut(), entry.catalog_rid.slot_id);
+        let mut index_pages = Vec::new();
+        for root_page in index_roots {
+            index_pages.extend(BPlusTree::collect_pages(pager, root_page)?);
         }
 
-        for page_id in entry.page_chain {
-            let page = pager.read_page_mut(page_id)?;
-            SlottedPage::init(page.data_mut());
+        let entry = self.tables.remove(&key).expect("tabla verificada");
+        let cat_hint = {
+            let cat_page = pager.read_page_mut(entry.catalog_rid.page_id)?;
+            SlottedPage::delete(cat_page.data_mut(), entry.catalog_rid.slot_id);
+            max_insertable_bytes(cat_page.data())
+        };
+        self.catalog_pages
+            .update_hint(entry.catalog_rid.page_id, cat_hint);
+
+        for &page_id in entry.page_chain.as_slice() {
+            pager.free_page(page_id)?;
+        }
+        for page_id in index_pages {
+            pager.free_page(page_id)?;
         }
 
         pager.flush_all()?;
@@ -483,7 +546,7 @@ impl TableStore {
             .tables
             .get(&table_name.to_ascii_lowercase())
             .ok_or_else(|| DbError::ExecutionError(format!("la tabla '{table_name}' no existe")))?;
-        for &page_id in &entry.page_chain {
+        for &page_id in entry.page_chain.as_slice() {
             let data = pager.read_page(page_id)?.data();
             for slot_id in 0..SlottedPage::slot_count(data) {
                 let Some(raw) = SlottedPage::get(data, slot_id)? else {
@@ -508,7 +571,7 @@ impl TableStore {
             .ok_or_else(|| DbError::ExecutionError(format!("la tabla '{table_name}' no existe")))?;
 
         let mut total = 0u64;
-        for &page_id in &entry.page_chain {
+        for &page_id in entry.page_chain.as_slice() {
             let page = pager.read_page(page_id)?;
             total += u64::from(SlottedPage::live_count(page.data()));
         }
@@ -605,7 +668,7 @@ impl TableStore {
         Ok(())
     }
 
-    /// Elimina un índice secundario por nombre del catálogo.
+    /// Elimina un índice secundario por nombre del catálogo y libera todas sus páginas B+ Tree.
     pub fn drop_index(&mut self, pager: &mut Pager, index_name: &str) -> Result<()> {
         let target_key = self
             .tables
@@ -623,15 +686,26 @@ impl TableStore {
             })?;
 
         let (table_key, idx_pos) = target_key;
+        let root_page = {
+            let entry = self.tables.get(&table_key).expect("tabla existe");
+            let idx = &entry.schema.indexes[idx_pos];
+            if entry.schema.columns[idx.column_index].primary_key {
+                return Err(DbError::ExecutionError(format!(
+                    "no se puede eliminar el índice automático de PRIMARY KEY '{index_name}'"
+                )));
+            }
+            idx.root_page
+        };
+
+        let index_pages = BPlusTree::collect_pages(pager, root_page)?;
         let entry = self.tables.get_mut(&table_key).expect("tabla existe");
-        let col_idx = entry.schema.indexes[idx_pos].column_index;
-        if entry.schema.columns[col_idx].primary_key {
-            return Err(DbError::ExecutionError(format!(
-                "no se puede eliminar el índice automático de PRIMARY KEY '{index_name}'"
-            )));
-        }
         entry.schema.indexes.remove(idx_pos);
         persist_table_schema(pager, &mut self.catalog_pages, entry)?;
+
+        for page_id in index_pages {
+            pager.free_page(page_id)?;
+        }
+
         pager.flush_all()?;
         Ok(())
     }
@@ -644,13 +718,15 @@ impl TableStore {
         rids: &[RecordId],
     ) -> Result<usize> {
         let key = table_name.to_ascii_lowercase();
-        let entry = self
-            .tables
-            .get(&key)
-            .ok_or_else(|| DbError::ExecutionError(format!("la tabla '{table_name}' no existe")))?;
-        let indexes = entry.schema.indexes.clone();
+        let indexes = {
+            let entry = self.tables.get(&key).ok_or_else(|| {
+                DbError::ExecutionError(format!("la tabla '{table_name}' no existe"))
+            })?;
+            entry.schema.indexes.clone()
+        };
 
         let mut deleted = 0;
+        let mut updated_hints: Vec<(PageId, u16)> = Vec::new();
         for &rid in rids {
             if !indexes.is_empty() {
                 let row = Self::fetch_row(pager, rid)?;
@@ -664,6 +740,13 @@ impl TableStore {
             let page = pager.read_page_mut(rid.page_id)?;
             if SlottedPage::delete(page.data_mut(), rid.slot_id) {
                 deleted += 1;
+                updated_hints.push((rid.page_id, max_insertable_bytes(page.data())));
+            }
+        }
+
+        if let Some(entry) = self.tables.get_mut(&key) {
+            for (page_id, hint) in updated_hints {
+                entry.page_chain.update_hint(page_id, hint);
             }
         }
 
@@ -697,13 +780,15 @@ impl TableStore {
             .get_mut(&key)
             .ok_or_else(|| DbError::ExecutionError(format!("la tabla '{table_name}' no existe")))?;
 
-        let updated_in_place = {
+        let (updated_in_place, old_hint) = {
             let page = pager.read_page_mut(old_rid.page_id)?;
-            SlottedPage::update(page.data_mut(), old_rid.slot_id, &encoded)?
+            let ok = SlottedPage::update(page.data_mut(), old_rid.slot_id, &encoded)?;
+            (ok, max_insertable_bytes(page.data()))
         };
 
         let mut schema_changed = false;
         let new_rid = if updated_in_place {
+            entry.page_chain.update_hint(old_rid.page_id, old_hint);
             old_rid
         } else {
             let rid =
@@ -712,8 +797,12 @@ impl TableStore {
                     schema_changed = true;
                     Ok(())
                 })?;
-            let old_page = pager.read_page_mut(old_rid.page_id)?;
-            SlottedPage::delete(old_page.data_mut(), old_rid.slot_id);
+            let hint = {
+                let old_page = pager.read_page_mut(old_rid.page_id)?;
+                SlottedPage::delete(old_page.data_mut(), old_rid.slot_id);
+                max_insertable_bytes(old_page.data())
+            };
+            entry.page_chain.update_hint(old_rid.page_id, hint);
             rid
         };
 
@@ -745,7 +834,7 @@ impl TableStore {
 
     /// Páginas ocupadas actualmente por el catálogo de tablas (para Modo Rayos X).
     pub fn catalog_pages(&self) -> &[PageId] {
-        &self.catalog_pages
+        self.catalog_pages.as_slice()
     }
 
     /// Mapa `(nombre_tabla, cadena_de_páginas, esquema)` para diagnóstico `.pages`.
@@ -766,30 +855,35 @@ fn pad_row_for_schema(row: &mut Row, expected_cols: usize) {
 
 fn persist_table_schema(
     pager: &mut Pager,
-    catalog_pages: &mut Vec<PageId>,
+    catalog_pages: &mut PageChain,
     entry: &mut TableEntry,
 ) -> Result<()> {
     let encoded = entry.schema.encode();
-    let updated = {
+    let (updated, hint) = {
         let cat_page = pager.read_page_mut(entry.catalog_rid.page_id)?;
-        SlottedPage::update(cat_page.data_mut(), entry.catalog_rid.slot_id, &encoded)?
+        let ok = SlottedPage::update(cat_page.data_mut(), entry.catalog_rid.slot_id, &encoded)?;
+        (ok, max_insertable_bytes(cat_page.data()))
     };
-    if !updated {
+    if updated {
+        catalog_pages.update_hint(entry.catalog_rid.page_id, hint);
+    } else {
         let new_rid = insert_into_page_chain(pager, catalog_pages, &encoded, |p, first_id| {
             p.set_catalog_page(first_id)
         })?;
-        {
+        let old_hint = {
             let old_page = pager.read_page_mut(entry.catalog_rid.page_id)?;
             SlottedPage::delete(old_page.data_mut(), entry.catalog_rid.slot_id);
-        }
+            max_insertable_bytes(old_page.data())
+        };
+        catalog_pages.update_hint(entry.catalog_rid.page_id, old_hint);
         entry.catalog_rid = new_rid;
     }
     Ok(())
 }
 
 /// Recorre y valida una cadena de *Slotted Pages* comenzando en `first_page`.
-fn load_page_chain(pager: &mut Pager, first_page: PageId) -> Result<Vec<PageId>> {
-    let mut chain = Vec::new();
+fn load_page_chain(pager: &mut Pager, first_page: PageId) -> Result<PageChain> {
+    let mut chain = PageChain::new();
     let mut visited = HashSet::new();
     let mut current = first_page;
 
@@ -800,9 +894,11 @@ fn load_page_chain(pager: &mut Pager, first_page: PageId) -> Result<Vec<PageId>>
             )));
         }
         let page = pager.read_page(current)?;
-        SlottedPage::validate(page.data())?;
-        let next = SlottedPage::next_page(page.data());
-        chain.push(current);
+        let data = page.data();
+        SlottedPage::validate(data)?;
+        let next = SlottedPage::next_page(data);
+        let hint = max_insertable_bytes(data);
+        chain.push(current, hint);
         current = next;
     }
 
@@ -810,10 +906,11 @@ fn load_page_chain(pager: &mut Pager, first_page: PageId) -> Result<Vec<PageId>>
 }
 
 /// Inserta un registro binario en una cadena de *Slotted Pages*, reutilizando espacio
-/// libre de páginas existentes o reservando y enlazando una página nueva al final.
+/// libre de páginas existentes (guiado por pistas de espacio libre sin leer páginas llenas)
+/// o reservando y enlazando una página nueva al final.
 pub(crate) fn insert_into_page_chain<F>(
     pager: &mut Pager,
-    page_chain: &mut Vec<PageId>,
+    page_chain: &mut PageChain,
     encoded: &[u8],
     on_first_page: F,
 ) -> Result<RecordId>
@@ -828,24 +925,14 @@ where
     }
 
     for idx in (0..page_chain.len()).rev() {
-        let page_id = page_chain[idx];
-        let can_fit = {
-            let page = pager.read_page(page_id)?;
-            let data = page.data();
-            // Ruta rápida O(1): 2 lecturas de u16 sin recorrer el directorio de ranuras.
-            if SlottedPage::contiguous_free_space(data) >= encoded.len() + SLOT_SIZE {
-                true
-            } else {
-                let has_tombstone = SlottedPage::live_count(data) < SlottedPage::slot_count(data);
-                let needed = encoded.len() + if has_tombstone { 0 } else { SLOT_SIZE };
-                SlottedPage::reclaimable_free_space(data) >= needed
-            }
-        };
-        if !can_fit {
+        if usize::from(page_chain.free_space[idx]) < encoded.len() {
             continue;
         }
+        let page_id = page_chain.pages[idx];
         let page = pager.read_page_mut(page_id)?;
-        if let Some(slot_id) = SlottedPage::insert(page.data_mut(), encoded)? {
+        let inserted = SlottedPage::insert(page.data_mut(), encoded)?;
+        page_chain.free_space[idx] = max_insertable_bytes(page.data());
+        if let Some(slot_id) = inserted {
             return Ok(RecordId { page_id, slot_id });
         }
     }
@@ -856,20 +943,23 @@ where
         SlottedPage::init(page.data_mut());
     }
 
-    if let Some(&prev_tail) = page_chain.last() {
+    if let Some(prev_tail) = page_chain.last() {
         let tail = pager.read_page_mut(prev_tail)?;
         SlottedPage::set_next_page(tail.data_mut(), new_page_id);
     } else {
         on_first_page(pager, new_page_id)?;
     }
-    page_chain.push(new_page_id);
 
-    let new_page = pager.read_page_mut(new_page_id)?;
-    let slot_id =
-        SlottedPage::insert(new_page.data_mut(), encoded)?.ok_or(DbError::RecordTooLarge {
-            size: encoded.len(),
-            max: MAX_RECORD_SIZE,
-        })?;
+    let (slot_id, free_hint) = {
+        let new_page = pager.read_page_mut(new_page_id)?;
+        let slot_id =
+            SlottedPage::insert(new_page.data_mut(), encoded)?.ok_or(DbError::RecordTooLarge {
+                size: encoded.len(),
+                max: MAX_RECORD_SIZE,
+            })?;
+        (slot_id, max_insertable_bytes(new_page.data()))
+    };
+    page_chain.push(new_page_id, free_hint);
 
     Ok(RecordId {
         page_id: new_page_id,

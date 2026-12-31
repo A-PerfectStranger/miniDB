@@ -108,6 +108,12 @@ pub enum Expr {
         expr: Box<Expr>,
         negated: bool,
     },
+    Between {
+        expr: Box<Expr>,
+        low: Box<Expr>,
+        high: Box<Expr>,
+        negated: bool,
+    },
     UnaryNot(Box<Expr>),
     Binary {
         left: Box<Expr>,
@@ -827,23 +833,11 @@ impl Parser {
             let low = self.parse_primary()?;
             self.expect_keyword(Keyword::And)?;
             let high = self.parse_primary()?;
-            let between_expr = Expr::Binary {
-                left: Box::new(Expr::Binary {
-                    left: Box::new(left.clone()),
-                    op: BinaryOp::GtEq,
-                    right: Box::new(low),
-                }),
-                op: BinaryOp::And,
-                right: Box::new(Expr::Binary {
-                    left: Box::new(left),
-                    op: BinaryOp::LtEq,
-                    right: Box::new(high),
-                }),
-            };
-            return Ok(if negated_pred {
-                Expr::UnaryNot(Box::new(between_expr))
-            } else {
-                between_expr
+            return Ok(Expr::Between {
+                expr: Box::new(left),
+                low: Box::new(low),
+                high: Box::new(high),
+                negated: negated_pred,
             });
         }
 
