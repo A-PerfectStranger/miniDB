@@ -46,6 +46,7 @@ pub struct DbHeader {
     pub page_count: u32,
     pub first_data_page: PageId,
     pub catalog_page: PageId,
+    pub free_list_head: PageId,
 }
 
 impl DbHeader {
@@ -57,6 +58,7 @@ impl DbHeader {
             page_count: 1,
             first_data_page: 0,
             catalog_page: 0,
+            free_list_head: 0,
         }
     }
 
@@ -68,6 +70,7 @@ impl DbHeader {
         buf[16..20].copy_from_slice(&self.page_count.to_le_bytes());
         buf[20..24].copy_from_slice(&self.first_data_page.to_le_bytes());
         buf[24..28].copy_from_slice(&self.catalog_page.to_le_bytes());
+        buf[28..32].copy_from_slice(&self.free_list_head.to_le_bytes());
     }
 
     /// Lee y valida la cabecera desde los bytes de la página 0.
@@ -101,6 +104,7 @@ impl DbHeader {
 
         let first_data_page = u32::from_le_bytes(buf[20..24].try_into().unwrap());
         let catalog_page = u32::from_le_bytes(buf[24..28].try_into().unwrap());
+        let free_list_head = u32::from_le_bytes(buf[28..32].try_into().unwrap());
 
         if first_data_page >= page_count && first_data_page != 0 {
             return Err(DbError::CorruptData(format!(
@@ -112,6 +116,11 @@ impl DbHeader {
                 "catalog_page ({catalog_page}) fuera de rango (page_count={page_count})"
             )));
         }
+        if free_list_head >= page_count && free_list_head != 0 {
+            return Err(DbError::CorruptData(format!(
+                "free_list_head ({free_list_head}) fuera de rango (page_count={page_count})"
+            )));
+        }
 
         Ok(Self {
             version,
@@ -119,6 +128,7 @@ impl DbHeader {
             page_count,
             first_data_page,
             catalog_page,
+            free_list_head,
         })
     }
 }
@@ -356,8 +366,18 @@ impl Pager {
                 "no hay ninguna transacción activa para confirmar (COMMIT)".into(),
             ));
         }
+        self.flush_dirty_pages()?;
         self.in_transaction = false;
-        self.flush_all()
+        Ok(())
+    }
+
+    /// Inyecta un error de E/S en el siguiente registro WAL tras `after_batches` lotes
+    /// completos de 16 páginas (para pruebas de fallo durante `COMMIT`).
+    #[doc(hidden)]
+    pub fn fail_next_wal_write_after_batches_for_test(&mut self, after_batches: usize) {
+        if let PagerBackend::File { wal, .. } = &mut self.backend {
+            wal.fail_next_write_after_batches_for_test(after_batches);
+        }
     }
 
     /// Escribe la transacción activa en el WAL con `COMMIT` y `sync_data`, pero **omite**
@@ -442,21 +462,60 @@ impl Pager {
         self.sync_header_into_page0()
     }
 
+    /// Libera una página poniéndola completamente en ceros y encadenándola en la freelist.
+    pub fn free_page(&mut self, page_id: PageId) -> Result<()> {
+        if page_id == 0 || page_id >= self.header.page_count {
+            return Err(DbError::CorruptData(format!(
+                "intento de liberar página inválida: {page_id} (page_count={})",
+                self.header.page_count
+            )));
+        }
+        let next_free = self.header.free_list_head;
+        {
+            let page = self.read_page_mut(page_id)?;
+            let buf = page.data_mut();
+            buf.fill(0);
+            buf[4..8].copy_from_slice(&next_free.to_le_bytes());
+        }
+        self.header.free_list_head = page_id;
+        self.sync_header_into_page0()
+    }
+
     pub fn allocate_page(&mut self) -> Result<PageId> {
+        if self.header.free_list_head != 0 {
+            let reused_id = self.header.free_list_head;
+            let page_count = self.header.page_count;
+            let next_free = {
+                let page = self.read_page_mut(reused_id)?;
+                let buf = page.data_mut();
+                if buf[0] != 0 {
+                    return Err(DbError::CorruptData(format!(
+                        "página libre {reused_id} en freelist tiene tipo inesperado {}",
+                        buf[0]
+                    )));
+                }
+                let next = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                if next != 0 && (next >= page_count || next == reused_id) {
+                    return Err(DbError::CorruptData(format!(
+                        "puntero freelist inválido ({next}) en página {reused_id}"
+                    )));
+                }
+                buf.fill(0);
+                next
+            };
+            self.header.free_list_head = next_free;
+            self.sync_header_into_page0()?;
+            return Ok(reused_id);
+        }
+
         let new_id = self.header.page_count;
         let next_count = self.header.page_count.checked_add(1).ok_or_else(|| {
             DbError::CorruptData("se alcanzó el límite máximo de páginas (u32::MAX)".into())
         })?;
 
-        self.evict_if_full(None)?;
+        self.evict_if_full(None);
 
         let new_page = Page::zeroed(new_id);
-        if !self.in_transaction
-            && let PagerBackend::Memory(store) = &mut self.backend
-        {
-            store.push(new_page.data.clone());
-        }
-
         self.header.page_count = next_count;
         let tick = self.next_tick();
         self.pages.insert(
@@ -494,7 +553,10 @@ impl Pager {
         if self.in_transaction {
             return Ok(());
         }
+        self.flush_dirty_pages()
+    }
 
+    fn flush_dirty_pages(&mut self) -> Result<()> {
         let mut dirty_ids: Vec<PageId> = self
             .pages
             .iter()
@@ -527,16 +589,20 @@ impl Pager {
 
                 // 2. Aplicar páginas al `.db` (datos primero, página 0 al final) y sincronizar.
                 for &id in dirty_ids.iter().filter(|&&id| id != 0) {
-                    let entry = self.pages.get_mut(&id).expect("página dirty existe");
+                    let entry = self.pages.get(&id).expect("página dirty existe");
                     write_raw_page(file, id, entry.page.data())?;
-                    entry.dirty = false;
                 }
                 if has_page0 {
-                    let entry = self.pages.get_mut(&0).expect("página 0 existe");
+                    let entry = self.pages.get(&0).expect("página 0 existe");
                     write_raw_page(file, 0, entry.page.data())?;
-                    entry.dirty = false;
                 }
                 file.sync_data()?;
+
+                for &id in &dirty_ids {
+                    if let Some(entry) = self.pages.get_mut(&id) {
+                        entry.dirty = false;
+                    }
+                }
 
                 // 3. Checkpoint: truncar el `.wal` ahora que `.db` está completamente al día.
                 wal.checkpoint()?;
@@ -563,7 +629,7 @@ impl Pager {
         }
 
         self.stats.misses += 1;
-        self.evict_if_full(Some(page_id))?;
+        self.evict_if_full(Some(page_id));
 
         let page = match &mut self.backend {
             PagerBackend::File { file, .. } => read_raw_page(file, page_id)?,
@@ -590,40 +656,24 @@ impl Pager {
         Ok(())
     }
 
-    /// Política LRU con garantía **NO-STEAL** durante transacciones activas.
-    fn evict_if_full(&mut self, protected: Option<PageId>) -> Result<()> {
-        if self.pages.len() < self.cache_capacity {
-            return Ok(());
+    /// Política LRU con garantía **NO-STEAL** estricta: nunca escribe páginas sucias
+    /// directamente al `.db` saltándose el WAL; solo desaloja páginas limpias.
+    fn evict_if_full(&mut self, protected: Option<PageId>) {
+        while self.pages.len() >= self.cache_capacity {
+            let victim_id = self
+                .pages
+                .iter()
+                .filter(|&(&id, entry)| id != 0 && Some(id) != protected && !entry.dirty)
+                .min_by_key(|&(_, entry)| entry.last_used)
+                .map(|(&id, _)| id);
+
+            let Some(victim_id) = victim_id else {
+                break;
+            };
+
+            self.pages.remove(&victim_id).expect("víctima existe");
+            self.stats.evictions += 1;
         }
-
-        let in_tx = self.in_transaction;
-        let victim_id = self
-            .pages
-            .iter()
-            .filter(|&(&id, entry)| id != 0 && Some(id) != protected && (!in_tx || !entry.dirty))
-            .min_by_key(|&(_, entry)| entry.last_used)
-            .map(|(&id, _)| id);
-
-        let Some(victim_id) = victim_id else {
-            return Ok(());
-        };
-
-        let victim = self.pages.remove(&victim_id).expect("víctima existe");
-        self.stats.evictions += 1;
-
-        if victim.dirty {
-            self.stats.dirty_evictions += 1;
-            match &mut self.backend {
-                PagerBackend::File { file, .. } => {
-                    write_raw_page(file, victim_id, victim.page.data())?;
-                }
-                PagerBackend::Memory(store) => {
-                    write_memory_page(store, victim_id, victim.page.data());
-                }
-            }
-        }
-
-        Ok(())
     }
 
     fn sync_header_into_page0(&mut self) -> Result<()> {
@@ -697,32 +747,49 @@ mod tests {
     }
 
     #[test]
-    fn lru_buffer_pool_evicts_least_recently_used_and_preserves_dirty_writes() {
+    fn lru_buffer_pool_evicts_clean_pages_and_never_steals_dirty_pages() {
         let path = temp_db_path("lru_eviction");
         cleanup(&path);
 
+        // 1. Escribir más páginas sucias que `cache_capacity` y caer sin `flush_all()`
+        //    NO debe escribir páginas al `.db` ni corromper el archivo al reabrir.
+        {
+            let mut pager = Pager::open_with_capacity(&path, 4).unwrap();
+            for i in 1..=8u8 {
+                let id = pager.allocate_page().unwrap();
+                pager.read_page_mut(id).unwrap().data_mut()[0] = i * 10;
+            }
+            assert_eq!(pager.stats().dirty_evictions, 0);
+            assert_eq!(fs::metadata(&path).unwrap().len(), PAGE_SIZE as u64);
+        }
+        {
+            let pager = Pager::open_with_capacity(&path, 4).unwrap();
+            assert_eq!(pager.page_count(), 1);
+        }
+
+        // 2. Con `flush_all()` entre escrituras, las páginas limpias se desalojan respetando LRU.
         {
             let mut pager = Pager::open_with_capacity(&path, 4).unwrap();
             let mut ids = Vec::new();
             for i in 1..=8u8 {
                 let id = pager.allocate_page().unwrap();
                 pager.read_page_mut(id).unwrap().data_mut()[0] = i * 10;
+                pager.flush_all().unwrap();
                 ids.push(id);
                 assert!(
                     pager.cached_page_count() <= 4,
-                    "la caché nunca debe superar cache_capacity"
+                    "la caché nunca debe superar cache_capacity cuando hay páginas limpias"
                 );
             }
 
             assert!(pager.stats().evictions >= 5);
-            assert!(pager.stats().dirty_evictions >= 5);
+            assert_eq!(pager.stats().dirty_evictions, 0);
 
             for (idx, &id) in ids.iter().enumerate() {
                 let val = pager.read_page(id).unwrap().data()[0];
                 assert_eq!(val, ((idx as u8) + 1) * 10);
             }
             assert!(pager.stats().misses > 0);
-            pager.flush_all().unwrap();
         }
 
         {

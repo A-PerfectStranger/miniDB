@@ -68,29 +68,6 @@ pub fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Registro físico almacenado secuencialmente en el Write-Ahead Log.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WalRecord {
-    Begin {
-        lsn: u64,
-        tx_id: u64,
-    },
-    PageImage {
-        lsn: u64,
-        tx_id: u64,
-        page_id: PageId,
-        data: Box<[u8; PAGE_SIZE]>,
-    },
-    Commit {
-        lsn: u64,
-        tx_id: u64,
-    },
-    Rollback {
-        lsn: u64,
-        tx_id: u64,
-    },
-}
-
 /// Resumen estructurado producido al ejecutar recuperación tras fallos (*Crash Recovery*).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
@@ -119,6 +96,7 @@ pub struct Wal {
     file: crate::files::LockedFile,
     next_lsn: u64,
     next_tx_id: u64,
+    fail_next_write_after_batches: Option<usize>,
 }
 
 impl Wal {
@@ -138,7 +116,15 @@ impl Wal {
             file,
             next_lsn: 1,
             next_tx_id: 1,
+            fail_next_write_after_batches: None,
         })
+    }
+
+    /// Inyecta un error de E/S en la siguiente llamada a `log_pages` tras escribir
+    /// `after_batches` lotes completos de 16 páginas (para pruebas de fallo en `COMMIT`).
+    #[doc(hidden)]
+    pub fn fail_next_write_after_batches_for_test(&mut self, after_batches: usize) {
+        self.fail_next_write_after_batches = Some(after_batches);
     }
 
     /// Registra una transacción completa (`BEGIN`, todas las `PageImage`, y `COMMIT`)
@@ -159,34 +145,61 @@ impl Wal {
         let tx_id = self.next_tx_id;
         self.next_tx_id += 1;
 
-        // Escribir en lotes acotados sin duplicar toda la transacción en memoria.
-        const BATCH: usize = 16;
-        let mut buffer = Vec::with_capacity(
-            (RECORD_HEADER_SIZE + CHECKSUM_SIZE) * 2
-                + pages.len().min(BATCH) * (RECORD_HEADER_SIZE + 4 + PAGE_SIZE + CHECKSUM_SIZE),
-        );
-        encode_record(&mut buffer, REC_BEGIN, self.alloc_lsn(), tx_id, &[]);
-        let mut payload = [0u8; 4 + PAGE_SIZE];
-        for (i, &(page_id, data)) in pages.iter().enumerate() {
-            if i > 0 && i.is_multiple_of(BATCH) {
-                self.file.write_all(&buffer)?;
-                buffer.clear();
-            }
-            payload[..4].copy_from_slice(&page_id.to_le_bytes());
-            payload[4..].copy_from_slice(data);
-            encode_record(
-                &mut buffer,
-                REC_PAGE_IMAGE,
-                self.alloc_lsn(),
-                tx_id,
-                &payload,
+        let start_len = self.file.metadata()?.len();
+        self.file.seek(SeekFrom::Start(start_len))?;
+        let fail_after = self.fail_next_write_after_batches.take();
+
+        let write_result: Result<()> = (|| {
+            // Escribir en lotes acotados sin duplicar toda la transacción en memoria.
+            const BATCH: usize = 16;
+            let mut buffer = Vec::with_capacity(
+                (RECORD_HEADER_SIZE + CHECKSUM_SIZE) * 2
+                    + pages.len().min(BATCH) * (RECORD_HEADER_SIZE + 4 + PAGE_SIZE + CHECKSUM_SIZE),
             );
+            let mut batches_written = 0usize;
+            encode_record(&mut buffer, REC_BEGIN, self.alloc_lsn(), tx_id, &[]);
+            let mut payload = [0u8; 4 + PAGE_SIZE];
+            for (i, &(page_id, data)) in pages.iter().enumerate() {
+                if i > 0 && i.is_multiple_of(BATCH) {
+                    if fail_after == Some(batches_written) {
+                        return Err(DbError::Io(std::io::Error::other(
+                            "fallo simulado de E/S durante escritura WAL",
+                        )));
+                    }
+                    self.file.write_all(&buffer)?;
+                    buffer.clear();
+                    batches_written += 1;
+                }
+                payload[..4].copy_from_slice(&page_id.to_le_bytes());
+                payload[4..].copy_from_slice(data);
+                encode_record(
+                    &mut buffer,
+                    REC_PAGE_IMAGE,
+                    self.alloc_lsn(),
+                    tx_id,
+                    &payload,
+                );
+            }
+            if commit {
+                encode_record(&mut buffer, REC_COMMIT, self.alloc_lsn(), tx_id, &[]);
+            }
+            if fail_after.is_some_and(|n| batches_written >= n) {
+                return Err(DbError::Io(std::io::Error::other(
+                    "fallo simulado de E/S durante escritura WAL",
+                )));
+            }
+            self.file.write_all(&buffer)?;
+            self.file.sync_data()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            // Revertir cualquier lote escrito parcialmente para no dejar una cola corrupta en `.wal`.
+            let _ = self.file.set_len(start_len);
+            let _ = self.file.seek(SeekFrom::Start(start_len));
+            let _ = self.file.sync_data();
+            return Err(err);
         }
-        if commit {
-            encode_record(&mut buffer, REC_COMMIT, self.alloc_lsn(), tx_id, &[]);
-        }
-        self.file.write_all(&buffer)?;
-        self.file.sync_data()?;
         Ok(tx_id)
     }
 
@@ -247,6 +260,7 @@ impl Wal {
                 file,
                 next_lsn: 1,
                 next_tx_id: 1,
+                fail_next_write_after_batches: None,
             },
             report,
         ))

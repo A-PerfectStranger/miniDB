@@ -449,6 +449,7 @@ fn escape_json_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             other => out.push(other),
         }
     }
@@ -456,21 +457,17 @@ fn escape_json_str(s: &str) -> String {
 }
 
 fn write_csv_rows<W: Write>(writer: &mut W, columns: &[String], rows: &[Vec<Value>]) -> Result<()> {
-    let escape = |s: &str| {
-        if s.contains([',', '"', '\n', '\r']) {
-            format!("\"{}\"", s.replace('"', "\"\""))
-        } else {
-            s.to_string()
-        }
-    };
-    let headers: Vec<String> = columns.iter().map(|c| escape(c)).collect();
+    let headers: Vec<String> = columns
+        .iter()
+        .map(|c| crate::csv::escape_csv_field(c))
+        .collect();
     writeln!(writer, "{}", headers.join(","))?;
     for row in rows {
         let cells: Vec<String> = row
             .iter()
             .map(|v| match v {
                 Value::Null => String::new(),
-                other => escape(&other.to_string()),
+                other => crate::csv::escape_csv_field(&other.to_string()),
             })
             .collect();
         writeln!(writer, "{}", cells.join(","))?;

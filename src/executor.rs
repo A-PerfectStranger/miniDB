@@ -129,11 +129,14 @@ impl Executor {
         self.db.begin_transaction()?;
         match self.execute_inner(plan) {
             Ok(result) => {
-                self.db.commit_transaction()?;
+                if let Err(err) = self.db.commit_transaction() {
+                    let _ = self.db.rollback_transaction();
+                    return Err(err);
+                }
                 Ok(result)
             }
             Err(err) => {
-                self.db.rollback_transaction()?;
+                let _ = self.db.rollback_transaction();
                 Err(err)
             }
         }
@@ -194,6 +197,8 @@ impl Executor {
                 filter,
                 primary_key_col,
             } => {
+                let pk_check_col = primary_key_col
+                    .filter(|pk_idx| assignments.iter().any(|(col_idx, _)| col_idx == pk_idx));
                 let mut updates = Vec::new();
                 let mut surviving_pks: HashSet<Value> = HashSet::new();
 
@@ -208,13 +213,13 @@ impl Executor {
                             new_row.values[*col_idx] = new_val.clone();
                         }
                         updates.push((rid, row, new_row));
-                    } else if let Some(pk_idx) = primary_key_col {
+                    } else if let Some(pk_idx) = pk_check_col {
                         surviving_pks.insert(row.values[pk_idx].clone());
                     }
                     Ok(true)
                 })?;
 
-                if let Some(pk_idx) = primary_key_col {
+                if let Some(pk_idx) = pk_check_col {
                     for (_, _, new_row) in &updates {
                         let pk_val = &new_row.values[pk_idx];
                         if !surviving_pks.insert(pk_val.clone()) {
@@ -303,6 +308,7 @@ impl Executor {
             }
             Plan::Aggregate {
                 input,
+                distinct,
                 group_by,
                 items,
                 having,
@@ -310,7 +316,7 @@ impl Executor {
                 limit,
             } => {
                 let rows = self.execute_scan(input, None)?;
-                execute_aggregate(rows, group_by, items, having, order_by, limit)
+                execute_aggregate(rows, distinct, group_by, items, having, order_by, limit)
             }
             Plan::Delete { table_name, filter } => {
                 let mut to_delete = Vec::new();
@@ -461,6 +467,7 @@ fn filter_rows(rows: impl Iterator<Item = Row>, filter: Option<&BoundExpr>) -> R
 
 fn execute_aggregate(
     rows: Vec<Row>,
+    distinct: bool,
     group_by: Option<(usize, String)>,
     items: Vec<BoundAggItem>,
     having: Option<BoundHavingExpr>,
@@ -507,13 +514,17 @@ fn execute_aggregate(
         for item in &items {
             let val = match item {
                 BoundAggItem::GroupKey { .. } => group_key.clone(),
-                BoundAggItem::Aggregate { op, .. } => compute_agg(op, &group_rows),
+                BoundAggItem::Aggregate { op, .. } => compute_agg(op, &group_rows)?,
             };
             projected.push(val);
         }
         out_rows.push(projected);
     }
 
+    if distinct {
+        let mut seen = HashSet::with_capacity(out_rows.len());
+        out_rows.retain(|row| seen.insert(row.clone()));
+    }
     if let Some(ord) = order_by {
         out_rows.sort_by(|a, b| {
             compare_for_sort(&a[ord.column_index], &b[ord.column_index], ord.ascending)
@@ -530,75 +541,64 @@ fn execute_aggregate(
 }
 
 fn eval_having_predicate(expr: &BoundHavingExpr, group_key: &Value, rows: &[Row]) -> Result<bool> {
-    match eval_having_expr(expr, group_key, rows)? {
-        Value::Bool(b) => Ok(b),
-        Value::Null => Ok(false),
-        other => Err(DbError::ExecutionError(format!(
-            "la cláusula HAVING debe evaluar a un booleano, no a {}",
-            other.type_name()
-        ))),
-    }
+    value_to_predicate(
+        &eval_having_expr(expr, group_key, rows)?,
+        "la cláusula HAVING",
+    )
 }
 
 fn eval_having_expr(expr: &BoundHavingExpr, group_key: &Value, rows: &[Row]) -> Result<Value> {
     match expr {
         BoundHavingExpr::GroupKey => Ok(group_key.clone()),
-        BoundHavingExpr::Aggregate(op) => Ok(compute_agg(op, rows)),
+        BoundHavingExpr::Aggregate(op) => compute_agg(op, rows),
         BoundHavingExpr::Literal(val) => Ok(val.clone()),
         BoundHavingExpr::IsNull { expr, negated } => {
             let is_null = matches!(eval_having_expr(expr, group_key, rows)?, Value::Null);
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
-        BoundHavingExpr::UnaryNot(inner) => match eval_having_expr(inner, group_key, rows)? {
-            Value::Bool(b) => Ok(Value::Bool(!b)),
-            Value::Null => Ok(Value::Null),
-            other => Err(DbError::ExecutionError(format!(
-                "el operador NOT requiere un booleano, se recibió {}",
-                other.type_name()
-            ))),
-        },
-        BoundHavingExpr::Binary { left, op, right } => match op {
-            BinaryOp::And => {
-                if !eval_having_predicate(left, group_key, rows)? {
-                    return Ok(Value::Bool(false));
-                }
-                Ok(Value::Bool(eval_having_predicate(right, group_key, rows)?))
-            }
-            BinaryOp::Or => {
-                if eval_having_predicate(left, group_key, rows)? {
-                    return Ok(Value::Bool(true));
-                }
-                Ok(Value::Bool(eval_having_predicate(right, group_key, rows)?))
-            }
-            _ => {
-                let lval = eval_having_expr(left, group_key, rows)?;
-                let rval = eval_having_expr(right, group_key, rows)?;
-                compare_values(&lval, *op, &rval)
-            }
-        },
+        BoundHavingExpr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => eval_between(expr, low, high, *negated, |e| {
+            eval_having_expr(e, group_key, rows)
+        }),
+        BoundHavingExpr::UnaryNot(inner) => eval_not(&eval_having_expr(inner, group_key, rows)?),
+        BoundHavingExpr::Binary { left, op, right } => {
+            eval_binary(left, *op, right, |e| eval_having_expr(e, group_key, rows))
+        }
     }
 }
 
-fn compute_agg(op: &BoundAggOp, rows: &[Row]) -> Value {
+fn compute_agg(op: &BoundAggOp, rows: &[Row]) -> Result<Value> {
     match *op {
-        BoundAggOp::CountStar => Value::Int(rows.len() as i64),
+        BoundAggOp::CountStar => Ok(Value::Int(rows.len() as i64)),
         BoundAggOp::Count(col) => {
             let n = rows
                 .iter()
                 .filter(|r| !matches!(r.values[col], Value::Null))
                 .count();
-            Value::Int(n as i64)
+            Ok(Value::Int(n as i64))
         }
         BoundAggOp::Sum(col) => {
-            let mut sum: i64 = 0;
+            let mut sum: i128 = 0;
             let mut any = false;
             for r in rows {
                 if let Value::Int(v) = r.values[col] {
-                    sum = sum.saturating_add(v);
+                    sum += i128::from(v);
                     any = true;
                 }
             }
-            if any { Value::Int(sum) } else { Value::Null }
+            if !any {
+                return Ok(Value::Null);
+            }
+            let total = i64::try_from(sum).map_err(|_| {
+                DbError::ExecutionError(
+                    "desbordamiento de entero en SUM (fuera de rango i64)".into(),
+                )
+            })?;
+            Ok(Value::Int(total))
         }
         BoundAggOp::Avg(col) => {
             let mut sum: i128 = 0;
@@ -610,9 +610,9 @@ fn compute_agg(op: &BoundAggOp, rows: &[Row]) -> Value {
                 }
             }
             if count > 0 {
-                Value::Float(sum as f64 / count as f64)
+                Ok(Value::Float(sum as f64 / count as f64))
             } else {
-                Value::Null
+                Ok(Value::Null)
             }
         }
         BoundAggOp::Min(col) => {
@@ -626,7 +626,7 @@ fn compute_agg(op: &BoundAggOp, rows: &[Row]) -> Value {
                     best = Some(v);
                 }
             }
-            best.cloned().unwrap_or(Value::Null)
+            Ok(best.cloned().unwrap_or(Value::Null))
         }
         BoundAggOp::Max(col) => {
             let mut best: Option<&Value> = None;
@@ -639,7 +639,7 @@ fn compute_agg(op: &BoundAggOp, rows: &[Row]) -> Value {
                     best = Some(v);
                 }
             }
-            best.cloned().unwrap_or(Value::Null)
+            Ok(best.cloned().unwrap_or(Value::Null))
         }
     }
 }
@@ -682,15 +682,126 @@ fn compare_for_sort(a: &Value, b: &Value, ascending: bool) -> Ordering {
 }
 
 #[inline]
-fn eval_predicate(expr: &BoundExpr, row: &Row) -> Result<bool> {
-    match eval_expr(expr, row)?.as_ref() {
+fn value_to_predicate(val: &Value, clause: &str) -> Result<bool> {
+    match val {
         Value::Bool(b) => Ok(*b),
         Value::Null => Ok(false),
         other => Err(DbError::ExecutionError(format!(
-            "la cláusula WHERE debe evaluar a un booleano, no a {}",
+            "{clause} debe evaluar a un booleano, no a {}",
             other.type_name()
         ))),
     }
+}
+
+#[inline]
+fn as_tri_bool(val: &Value, op: &str) -> Result<Option<bool>> {
+    match val {
+        Value::Bool(b) => Ok(Some(*b)),
+        Value::Null => Ok(None),
+        other => Err(DbError::ExecutionError(format!(
+            "el operador {op} requiere un booleano, se recibió {}",
+            other.type_name()
+        ))),
+    }
+}
+
+#[inline]
+fn eval_not(val: &Value) -> Result<Value> {
+    match as_tri_bool(val, "NOT")? {
+        Some(b) => Ok(Value::Bool(!b)),
+        None => Ok(Value::Null),
+    }
+}
+
+/// Lógica SQL de 3 valores (`TRUE` / `FALSE` / `NULL`) compartida por `WHERE` y `HAVING`.
+fn eval_binary<'a, E, V>(
+    left: &'a E,
+    op: BinaryOp,
+    right: &'a E,
+    mut eval: impl FnMut(&'a E) -> Result<V>,
+) -> Result<Value>
+where
+    V: std::borrow::Borrow<Value>,
+{
+    match op {
+        BinaryOp::And => {
+            let lval = eval(left)?;
+            match as_tri_bool(lval.borrow(), "AND")? {
+                Some(false) => Ok(Value::Bool(false)),
+                Some(true) => {
+                    let rval = eval(right)?;
+                    match as_tri_bool(rval.borrow(), "AND")? {
+                        Some(b) => Ok(Value::Bool(b)),
+                        None => Ok(Value::Null),
+                    }
+                }
+                None => {
+                    let rval = eval(right)?;
+                    match as_tri_bool(rval.borrow(), "AND")? {
+                        Some(false) => Ok(Value::Bool(false)),
+                        Some(true) | None => Ok(Value::Null),
+                    }
+                }
+            }
+        }
+        BinaryOp::Or => {
+            let lval = eval(left)?;
+            match as_tri_bool(lval.borrow(), "OR")? {
+                Some(true) => Ok(Value::Bool(true)),
+                Some(false) => {
+                    let rval = eval(right)?;
+                    match as_tri_bool(rval.borrow(), "OR")? {
+                        Some(b) => Ok(Value::Bool(b)),
+                        None => Ok(Value::Null),
+                    }
+                }
+                None => {
+                    let rval = eval(right)?;
+                    match as_tri_bool(rval.borrow(), "OR")? {
+                        Some(true) => Ok(Value::Bool(true)),
+                        Some(false) | None => Ok(Value::Null),
+                    }
+                }
+            }
+        }
+        _ => {
+            let lval = eval(left)?;
+            let rval = eval(right)?;
+            compare_values(lval.borrow(), op, rval.borrow())
+        }
+    }
+}
+
+fn eval_between<'a, E, V>(
+    expr: &'a E,
+    low: &'a E,
+    high: &'a E,
+    negated: bool,
+    mut eval: impl FnMut(&'a E) -> Result<V>,
+) -> Result<Value>
+where
+    V: std::borrow::Borrow<Value>,
+{
+    let val = eval(expr)?;
+    let lo = eval(low)?;
+    let hi = eval(high)?;
+    let ge = compare_values(val.borrow(), BinaryOp::GtEq, lo.borrow())?;
+    let le = compare_values(val.borrow(), BinaryOp::LtEq, hi.borrow())?;
+    let in_range = match (ge, le) {
+        (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
+        (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
+        _ => Value::Null,
+    };
+    if negated {
+        eval_not(&in_range)
+    } else {
+        Ok(in_range)
+    }
+}
+
+#[inline]
+fn eval_predicate(expr: &BoundExpr, row: &Row) -> Result<bool> {
+    value_to_predicate(eval_expr(expr, row)?.as_ref(), "la cláusula WHERE")
 }
 
 /// Evaluador de expresiones **zero-clone** usando `Cow<'a, Value>` para no clonar
@@ -707,37 +818,20 @@ fn eval_expr<'a>(expr: &'a BoundExpr, row: &'a Row) -> Result<Cow<'a, Value>> {
                 is_null
             })))
         }
-        BoundExpr::UnaryNot(inner) => match eval_expr(inner, row)?.as_ref() {
-            Value::Bool(b) => Ok(Cow::Owned(Value::Bool(!*b))),
-            Value::Null => Ok(Cow::Owned(Value::Null)),
-            other => Err(DbError::ExecutionError(format!(
-                "el operador NOT requiere un booleano, se recibió {}",
-                other.type_name()
-            ))),
-        },
-        BoundExpr::Binary { left, op, right } => match op {
-            BinaryOp::And => {
-                if !eval_predicate(left, row)? {
-                    return Ok(Cow::Owned(Value::Bool(false)));
-                }
-                Ok(Cow::Owned(Value::Bool(eval_predicate(right, row)?)))
-            }
-            BinaryOp::Or => {
-                if eval_predicate(left, row)? {
-                    return Ok(Cow::Owned(Value::Bool(true)));
-                }
-                Ok(Cow::Owned(Value::Bool(eval_predicate(right, row)?)))
-            }
-            _ => {
-                let lval = eval_expr(left, row)?;
-                let rval = eval_expr(right, row)?;
-                Ok(Cow::Owned(compare_values(
-                    lval.as_ref(),
-                    *op,
-                    rval.as_ref(),
-                )?))
-            }
-        },
+        BoundExpr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Ok(Cow::Owned(eval_between(expr, low, high, *negated, |e| {
+            eval_expr(e, row)
+        })?)),
+        BoundExpr::UnaryNot(inner) => Ok(Cow::Owned(eval_not(eval_expr(inner, row)?.as_ref())?)),
+        BoundExpr::Binary { left, op, right } => {
+            Ok(Cow::Owned(eval_binary(left, *op, right, |e| {
+                eval_expr(e, row)
+            })?))
+        }
     }
 }
 

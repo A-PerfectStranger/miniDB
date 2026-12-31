@@ -17,40 +17,6 @@ pub use row::{KvRecord, Row, Value};
 pub use slotted_page::{MAX_RECORD_SIZE, RecordId, SLOT_SIZE, SlottedPage};
 pub use table::{ColumnSchema, IndexSchema, TableSchema, TableStore};
 
-/// Almacén clave-valor simple en memoria (Fase 1).
-#[derive(Debug, Default)]
-pub struct MemoryStore {
-    data: HashMap<String, String>,
-}
-
-impl MemoryStore {
-    pub fn new() -> Self {
-        Self {
-            data: HashMap::new(),
-        }
-    }
-
-    pub fn set(&mut self, key: String, value: String) -> Option<String> {
-        self.data.insert(key, value)
-    }
-
-    pub fn get(&self, key: &str) -> Option<&str> {
-        self.data.get(key).map(String::as_str)
-    }
-
-    pub fn delete(&mut self, key: &str) -> bool {
-        self.data.remove(key).is_some()
-    }
-
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
-    }
-}
-
 /// Motor de almacenamiento unificado de `miniDB`.
 ///
 /// Un único [`Pager`] con caché LRU y WAL administra de forma atómica:
@@ -61,7 +27,7 @@ impl MemoryStore {
 pub struct Database {
     pager: Pager,
     kv_index: HashMap<String, RecordId>,
-    kv_page_chain: Vec<PageId>,
+    kv_page_chain: table::PageChain,
     tables: TableStore,
 }
 
@@ -77,7 +43,7 @@ impl Database {
         Self {
             pager: Pager::in_memory(),
             kv_index: HashMap::new(),
-            kv_page_chain: Vec::new(),
+            kv_page_chain: table::PageChain::new(),
             tables: TableStore::default(),
         }
     }
@@ -137,9 +103,39 @@ impl Database {
         self.pager.commit_to_wal_only_for_crash_test()
     }
 
+    /// Inyecta un error de E/S en el siguiente registro WAL tras `after_batches` lotes
+    /// completos de 16 páginas (para pruebas de fallo durante `COMMIT`).
+    #[doc(hidden)]
+    pub fn fail_next_wal_write_after_batches_for_test(&mut self, after_batches: usize) {
+        self.pager
+            .fail_next_wal_write_after_batches_for_test(after_batches);
+    }
+
     // --- Operaciones KV (Fases 1 y 2) ---
 
     pub fn kv_set(&mut self, key: String, value: String) -> Result<Option<String>> {
+        let auto_commit = !self.in_transaction();
+        if auto_commit {
+            self.begin_transaction()?;
+        }
+        match self.kv_set_inner(key, value) {
+            Ok(prev) => {
+                if auto_commit && let Err(err) = self.commit_transaction() {
+                    let _ = self.rollback_transaction();
+                    return Err(err);
+                }
+                Ok(prev)
+            }
+            Err(err) => {
+                if auto_commit {
+                    let _ = self.rollback_transaction();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn kv_set_inner(&mut self, key: String, value: String) -> Result<Option<String>> {
         let encoded = KvRecord::new(key.clone(), value).encode();
         if encoded.len() > MAX_RECORD_SIZE {
             return Err(DbError::RecordTooLarge {
@@ -150,24 +146,28 @@ impl Database {
 
         if let Some(&old_rid) = self.kv_index.get(&key) {
             let old_val = self.read_kv_value(old_rid)?;
-            let updated_in_place = {
+            let (updated_in_place, old_hint) = {
                 let page = self.pager.read_page_mut(old_rid.page_id)?;
-                SlottedPage::update(page.data_mut(), old_rid.slot_id, &encoded)?
+                let ok = SlottedPage::update(page.data_mut(), old_rid.slot_id, &encoded)?;
+                (ok, table::max_insertable_bytes(page.data()))
             };
-            if !updated_in_place {
+            if updated_in_place {
+                self.kv_page_chain.update_hint(old_rid.page_id, old_hint);
+            } else {
                 let new_rid = table::insert_into_page_chain(
                     &mut self.pager,
                     &mut self.kv_page_chain,
                     &encoded,
                     |p, first_id| p.set_first_data_page(first_id),
                 )?;
-                {
+                let hint = {
                     let old_page = self.pager.read_page_mut(old_rid.page_id)?;
                     SlottedPage::delete(old_page.data_mut(), old_rid.slot_id);
-                }
+                    table::max_insertable_bytes(old_page.data())
+                };
+                self.kv_page_chain.update_hint(old_rid.page_id, hint);
                 self.kv_index.insert(key, new_rid);
             }
-            self.pager.flush_all()?;
             return Ok(Some(old_val));
         }
 
@@ -178,7 +178,6 @@ impl Database {
             |p, first_id| p.set_first_data_page(first_id),
         )?;
         self.kv_index.insert(key, rid);
-        self.pager.flush_all()?;
         Ok(None)
     }
 
@@ -190,14 +189,40 @@ impl Database {
     }
 
     pub fn kv_delete(&mut self, key: &str) -> Result<bool> {
+        if !self.kv_index.contains_key(key) {
+            return Ok(false);
+        }
+        let auto_commit = !self.in_transaction();
+        if auto_commit {
+            self.begin_transaction()?;
+        }
+        match self.kv_delete_inner(key) {
+            Ok(removed) => {
+                if auto_commit && let Err(err) = self.commit_transaction() {
+                    let _ = self.rollback_transaction();
+                    return Err(err);
+                }
+                Ok(removed)
+            }
+            Err(err) => {
+                if auto_commit {
+                    let _ = self.rollback_transaction();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn kv_delete_inner(&mut self, key: &str) -> Result<bool> {
         let Some(rid) = self.kv_index.remove(key) else {
             return Ok(false);
         };
-        {
+        let hint = {
             let page = self.pager.read_page_mut(rid.page_id)?;
             SlottedPage::delete(page.data_mut(), rid.slot_id);
-        }
-        self.pager.flush_all()?;
+            table::max_insertable_bytes(page.data())
+        };
+        self.kv_page_chain.update_hint(rid.page_id, hint);
         Ok(true)
     }
 
@@ -320,7 +345,7 @@ impl Database {
     }
 
     pub fn kv_page_chain(&self) -> &[PageId] {
-        &self.kv_page_chain
+        self.kv_page_chain.as_slice()
     }
 
     pub fn pager(&self) -> &Pager {
@@ -332,9 +357,9 @@ impl Database {
     }
 }
 
-fn load_kv_state(pager: &mut Pager) -> Result<(HashMap<String, RecordId>, Vec<PageId>)> {
+fn load_kv_state(pager: &mut Pager) -> Result<(HashMap<String, RecordId>, table::PageChain)> {
     let mut kv_index = HashMap::new();
-    let mut kv_page_chain = Vec::new();
+    let mut kv_page_chain = table::PageChain::new();
     let mut visited = HashSet::new();
     let mut current = pager.header().first_data_page;
 
@@ -345,8 +370,9 @@ fn load_kv_state(pager: &mut Pager) -> Result<(HashMap<String, RecordId>, Vec<Pa
             )));
         }
         let page = pager.read_page(current)?;
-        SlottedPage::validate(page.data())?;
-        for (slot_id, raw) in SlottedPage::live_records(page.data())? {
+        let data = page.data();
+        SlottedPage::validate(data)?;
+        for (slot_id, raw) in SlottedPage::live_records(data)? {
             let record = KvRecord::decode(raw)?;
             let rid = RecordId {
                 page_id: current,
@@ -359,38 +385,11 @@ fn load_kv_state(pager: &mut Pager) -> Result<(HashMap<String, RecordId>, Vec<Pa
                 )));
             }
         }
-        let next = SlottedPage::next_page(page.data());
-        kv_page_chain.push(current);
+        let next = SlottedPage::next_page(data);
+        let hint = table::max_insertable_bytes(data);
+        kv_page_chain.push(current, hint);
         current = next;
     }
 
     Ok((kv_index, kv_page_chain))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn set_get_overwrite_and_delete() {
-        let mut store = MemoryStore::new();
-        assert!(store.is_empty());
-        assert_eq!(store.get("nombre"), None);
-
-        assert_eq!(store.set("nombre".into(), "Andres".into()), None);
-        assert_eq!(store.len(), 1);
-        assert_eq!(store.get("nombre"), Some("Andres"));
-
-        assert_eq!(
-            store.set("nombre".into(), "Laura".into()),
-            Some("Andres".into())
-        );
-        assert_eq!(store.len(), 1);
-        assert_eq!(store.get("nombre"), Some("Laura"));
-
-        assert!(store.delete("nombre"));
-        assert!(!store.delete("nombre"));
-        assert!(store.is_empty());
-        assert_eq!(store.get("nombre"), None);
-    }
 }

@@ -615,3 +615,448 @@ fn rejects_excessive_sql_complexity_and_keeps_session_usable() {
     }
     exec.execute_sql("SHOW TABLES").unwrap();
 }
+
+#[test]
+fn three_valued_null_logic_under_not_between_and_or_in_where_and_having() {
+    let mut exec = Executor::new();
+    exec.execute_sql_script(
+        "CREATE TABLE people (id INT PRIMARY KEY, grp TEXT, age INT);
+        INSERT INTO people VALUES (1, 'A', 15);
+        INSERT INTO people VALUES (2, 'A', 25);
+        INSERT INTO people VALUES (3, 'B', 35);
+        INSERT INTO people VALUES (4, 'B', NULL);
+        INSERT INTO people VALUES (5, 'C', NULL);",
+    )
+    .unwrap();
+
+    let query_ids = |exec: &mut Executor, sql: &str| -> Vec<i64> {
+        let ExecutionResult::QueryResult { rows, .. } = exec.execute_sql(sql).unwrap() else {
+            panic!("esperado QueryResult para {sql}");
+        };
+        rows.into_iter()
+            .map(|r| match r[0] {
+                Value::Int(n) => n,
+                ref other => panic!("esperado Int, recibido {other:?}"),
+            })
+            .collect()
+    };
+
+    // NULL no debe aparecer bajo NOT BETWEEN ni bajo NOT (a OR b)
+    assert_eq!(
+        query_ids(
+            &mut exec,
+            "SELECT id FROM people WHERE age NOT BETWEEN 20 AND 30 ORDER BY id ASC;",
+        ),
+        vec![1, 3]
+    );
+    assert_eq!(
+        query_ids(
+            &mut exec,
+            "SELECT id FROM people WHERE NOT (age = 20 OR age = 30) ORDER BY id ASC;",
+        ),
+        vec![1, 2, 3]
+    );
+    // NULL AND FALSE = FALSE -> NOT FALSE = TRUE (filas 4 y 5 cumplen); NULL AND TRUE = NULL (fila 4 excluida)
+    assert_eq!(
+        query_ids(
+            &mut exec,
+            "SELECT id FROM people WHERE NOT (age = 25 AND grp = 'A') ORDER BY id ASC;",
+        ),
+        vec![1, 3, 4, 5]
+    );
+    assert_eq!(
+        query_ids(
+            &mut exec,
+            "SELECT id FROM people WHERE NOT (age = 25 AND grp = 'B') ORDER BY id ASC;",
+        ),
+        vec![1, 2, 3, 5]
+    );
+    // NULL OR TRUE = TRUE -> NOT TRUE = FALSE; NULL OR FALSE = NULL -> NOT NULL = NULL
+    assert_eq!(
+        query_ids(
+            &mut exec,
+            "SELECT id FROM people WHERE NOT (age = 15 OR grp = 'B') ORDER BY id ASC;",
+        ),
+        vec![2]
+    );
+    // BETWEEN con cota NULL: 15 NOT BETWEEN 20 AND NULL => NOT (FALSE AND NULL) => TRUE
+    assert_eq!(
+        query_ids(
+            &mut exec,
+            "SELECT id FROM people WHERE age NOT BETWEEN 20 AND NULL ORDER BY id ASC;",
+        ),
+        vec![1]
+    );
+
+    // Misma lógica 3VL en HAVING: grupo 'C' tiene SUM(age) = NULL y no debe colarse tras NOT
+    let having_between = exec
+        .execute_sql(
+            "SELECT grp FROM people GROUP BY grp HAVING SUM(age) NOT BETWEEN 36 AND 50 ORDER BY grp ASC;",
+        )
+        .unwrap();
+    assert_eq!(
+        having_between,
+        ExecutionResult::QueryResult {
+            columns: vec!["grp".into()],
+            rows: vec![vec![Value::Text("B".into())]],
+        }
+    );
+    let having_not_or = exec
+        .execute_sql(
+            "SELECT grp FROM people GROUP BY grp HAVING NOT (SUM(age) = 40 OR SUM(age) = 99) ORDER BY grp ASC;",
+        )
+        .unwrap();
+    assert_eq!(
+        having_not_or,
+        ExecutionResult::QueryResult {
+            columns: vec!["grp".into()],
+            rows: vec![vec![Value::Text("B".into())]],
+        }
+    );
+}
+
+#[test]
+fn writes_and_index_creation_after_alter_table_add_column() {
+    let db_file = TempFile::new("alter_writes", "db");
+
+    {
+        let mut exec = Executor::open(db_file.path()).unwrap();
+        exec.execute_sql_script(
+            "CREATE TABLE items (id INT PRIMARY KEY, name TEXT);
+            INSERT INTO items VALUES (1, 'old1');
+            INSERT INTO items VALUES (2, 'old2');
+            INSERT INTO items VALUES (3, 'old3');
+            ALTER TABLE items ADD COLUMN score INT;",
+        )
+        .unwrap();
+
+        // UPDATE, DELETE y CREATE INDEX sobre filas escritas antes del ALTER TABLE
+        assert_eq!(
+            exec.execute_sql("UPDATE items SET score = 100 WHERE id = 1;")
+                .unwrap(),
+            ExecutionResult::RowsUpdated(1)
+        );
+        assert_eq!(
+            exec.execute_sql("UPDATE items SET name = 'old2_mod' WHERE id = 2;")
+                .unwrap(),
+            ExecutionResult::RowsUpdated(1)
+        );
+        assert_eq!(
+            exec.execute_sql("DELETE FROM items WHERE id = 3;").unwrap(),
+            ExecutionResult::RowsAffected(1)
+        );
+        exec.execute_sql("CREATE INDEX idx_score ON items (score);")
+            .unwrap();
+        exec.execute_sql("INSERT INTO items VALUES (4, 'new4', 200);")
+            .unwrap();
+
+        assert_eq!(
+            exec.execute_sql("SELECT id, name FROM items WHERE score = 100;")
+                .unwrap(),
+            ExecutionResult::QueryResult {
+                columns: vec!["id".into(), "name".into()],
+                rows: vec![vec![Value::Int(1), Value::Text("old1".into())]],
+            }
+        );
+    }
+
+    {
+        let mut reopened = Executor::open(db_file.path()).unwrap();
+        assert_eq!(
+            reopened
+                .execute_sql("SELECT id, name, score FROM items ORDER BY id ASC;")
+                .unwrap(),
+            ExecutionResult::QueryResult {
+                columns: vec!["id".into(), "name".into(), "score".into()],
+                rows: vec![
+                    vec![Value::Int(1), Value::Text("old1".into()), Value::Int(100)],
+                    vec![Value::Int(2), Value::Text("old2_mod".into()), Value::Null],
+                    vec![Value::Int(4), Value::Text("new4".into()), Value::Int(200)],
+                ],
+            }
+        );
+        assert_eq!(
+            reopened
+                .execute_sql("SELECT id FROM items WHERE score = 200;")
+                .unwrap(),
+            ExecutionResult::QueryResult {
+                columns: vec!["id".into()],
+                rows: vec![vec![Value::Int(4)]],
+            }
+        );
+    }
+}
+
+#[test]
+fn nested_between_parses_in_linear_memory() {
+    use minidb::parser::Parser;
+
+    let mut expr = String::from("1");
+    for _ in 0..30 {
+        expr = format!("({expr} BETWEEN 0 AND 2)");
+    }
+    let sql = format!("SELECT * FROM t WHERE {expr};");
+    assert!(Parser::parse_sql(&sql).is_ok());
+}
+
+#[test]
+fn distinct_with_group_by_sum_overflow_and_fastcount_order_by_validation() {
+    let mut exec = Executor::new();
+    exec.execute_sql_script(
+        "CREATE TABLE sales (dept TEXT, amount INT);
+        INSERT INTO sales VALUES ('eng', 10);
+        INSERT INTO sales VALUES ('ops', 20);
+        INSERT INTO sales VALUES ('hr', 30);
+        INSERT INTO sales VALUES ('hr', 40);",
+    )
+    .unwrap();
+
+    // Dos departamentos tienen COUNT(*) = 1; DISTINCT debe devolver una sola fila con 1 y otra con 2.
+    let res = exec
+        .execute_sql("SELECT DISTINCT COUNT(*) FROM sales GROUP BY dept;")
+        .unwrap();
+    let ExecutionResult::QueryResult { mut rows, .. } = res else {
+        panic!("esperado QueryResult");
+    };
+    rows.sort_by_key(|r| match r[0] {
+        Value::Int(n) => n,
+        _ => panic!(),
+    });
+    assert_eq!(rows, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
+
+    // FastCount no debe saltarse la validación de ORDER BY
+    assert!(matches!(
+        exec.execute_sql("SELECT COUNT(*) FROM sales ORDER BY bogus_col;"),
+        Err(DbError::ExecutionError(_))
+    ));
+
+    // SUM no debe saturar silenciosamente ni depender del orden de filas
+    exec.execute_sql_script(
+        "CREATE TABLE bigs (v INT);
+        INSERT INTO bigs VALUES (9223372036854775800);
+        INSERT INTO bigs VALUES (100);
+        INSERT INTO bigs VALUES (-100);",
+    )
+    .unwrap();
+    assert_eq!(
+        exec.execute_sql("SELECT SUM(v) FROM bigs;").unwrap(),
+        ExecutionResult::QueryResult {
+            columns: vec!["SUM(v)".into()],
+            rows: vec![vec![Value::Int(9223372036854775800)]],
+        }
+    );
+    exec.execute_sql("INSERT INTO bigs VALUES (100);").unwrap();
+    assert!(matches!(
+        exec.execute_sql("SELECT SUM(v) FROM bigs;"),
+        Err(DbError::ExecutionError(_))
+    ));
+}
+
+#[test]
+fn csv_single_column_null_roundtrip_bom_import_and_json_control_chars() {
+    use minidb::csv::{export_table_to_csv, import_csv_into_table};
+
+    let csv_null = TempFile::new("single_col_null", "csv");
+    let csv_bom = TempFile::new("utf8_bom", "csv");
+
+    let mut exec = Executor::new();
+    exec.execute_sql_script(
+        "CREATE TABLE notes (body TEXT);
+        INSERT INTO notes VALUES ('hola');
+        INSERT INTO notes VALUES (NULL);
+        INSERT INTO notes VALUES ('mundo');
+        CREATE TABLE notes_copy (body TEXT);",
+    )
+    .unwrap();
+    assert_eq!(
+        export_table_to_csv(exec.database_mut(), "notes", csv_null.path()).unwrap(),
+        3
+    );
+    assert_eq!(
+        import_csv_into_table(exec.database_mut(), csv_null.path(), "notes_copy").unwrap(),
+        3
+    );
+    assert_eq!(
+        exec.execute_sql("SELECT body FROM notes_copy;").unwrap(),
+        ExecutionResult::QueryResult {
+            columns: vec!["body".into()],
+            rows: vec![
+                vec![Value::Text("hola".into())],
+                vec![Value::Null],
+                vec![Value::Text("mundo".into())],
+            ],
+        }
+    );
+
+    // CSV con UTF-8 BOM (común desde Excel/Windows)
+    fs::write(csv_bom.path(), "\u{FEFF}id,name\r\n1,Ana\r\n2,Beto\r\n").unwrap();
+    exec.execute_sql("CREATE TABLE bom_users (id INT PRIMARY KEY, name TEXT);")
+        .unwrap();
+    assert_eq!(
+        import_csv_into_table(exec.database_mut(), csv_bom.path(), "bom_users").unwrap(),
+        2
+    );
+    assert_eq!(
+        exec.execute_sql("SELECT id, name FROM bom_users ORDER BY id ASC;")
+            .unwrap(),
+        ExecutionResult::QueryResult {
+            columns: vec!["id".into(), "name".into()],
+            rows: vec![
+                vec![Value::Int(1), Value::Text("Ana".into())],
+                vec![Value::Int(2), Value::Text("Beto".into())],
+            ],
+        }
+    );
+
+    // Escape de caracteres de control ASCII (< 0x20) en `.mode json`
+    let mut repl = Repl::new();
+    let script = "CREATE TABLE ctrl (msg TEXT);\n\
+                  INSERT INTO ctrl VALUES ('a\x00\x08\x1bb');\n\
+                  .mode json\n\
+                  SELECT msg FROM ctrl;\n\
+                  EXIT\n";
+    let mut out = Vec::new();
+    repl.run(Cursor::new(script.as_bytes()), &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("\"msg\": \"a\\u0000\\u0008\\u001bb\""),
+        "{text}"
+    );
+}
+
+#[test]
+fn join_on_rejects_type_mismatch_and_index_selection_is_deterministic() {
+    let mut exec = Executor::new();
+    exec.execute_sql_script(
+        "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, age INT, score INT);
+        CREATE TABLE orders (id INT PRIMARY KEY, user_id INT);
+        CREATE INDEX idx_age ON users (age);
+        CREATE INDEX idx_score ON users (score);",
+    )
+    .unwrap();
+
+    // JOIN ON con tipos incompatibles (TEXT = INT) debe fallar
+    assert!(matches!(
+        exec.execute_sql("SELECT users.id FROM users JOIN orders ON users.name = orders.id;"),
+        Err(DbError::ExecutionError(_))
+    ));
+
+    // PK equality siempre gana a secondary equality y los empates se rompen por col_idx
+    for _ in 0..10 {
+        assert_eq!(
+            exec.execute_sql("EXPLAIN SELECT * FROM users WHERE age = 25 AND id = 1;")
+                .unwrap(),
+            ExecutionResult::Explain(
+                "IndexScan(table=users, index=pk_users_id, range=[1, 1])".into()
+            )
+        );
+        assert_eq!(
+            exec.execute_sql("EXPLAIN SELECT * FROM users WHERE score = 10 AND age = 25;")
+                .unwrap(),
+            ExecutionResult::Explain(
+                "IndexScan(table=users, index=idx_age, range=[25, 25])".into()
+            )
+        );
+    }
+}
+
+#[test]
+fn drop_zeros_and_reuses_pages_and_bulk_inserts_use_free_space_hints() {
+    use minidb::index::BPlusTree;
+
+    let db_file = TempFile::new("freelist_hints", "db");
+    let mut exec = Executor::open_with_cache_capacity(db_file.path(), 16).unwrap();
+    exec.execute_sql("CREATE TABLE docs (id INT PRIMARY KEY, age INT, body TEXT);")
+        .unwrap();
+    exec.execute_sql("CREATE INDEX idx_age ON docs (age);")
+        .unwrap();
+
+    // Insertar 40 filas grandes (~2500 B c/u -> ~40 páginas): las pistas de espacio libre
+    // deben evitar el escaneo cuadrático O(páginas^2) de páginas ya llenas.
+    let big = "a".repeat(2500);
+    exec.execute_sql("BEGIN;").unwrap();
+    let stats_before = exec.database().cache_stats();
+    for id in 1..=40 {
+        exec.execute_sql(&format!(
+            "INSERT INTO docs VALUES ({id}, {}, '{big}');",
+            20 + (id % 5)
+        ))
+        .unwrap();
+    }
+    exec.execute_sql("COMMIT;").unwrap();
+    let stats_after = exec.database().cache_stats();
+    let page_accesses =
+        (stats_after.hits + stats_after.misses) - (stats_before.hits + stats_before.misses);
+    assert!(
+        page_accesses < 700,
+        "se esperaban accesos O(N) con pistas de espacio libre, pero hubo {page_accesses}"
+    );
+
+    // Recolectar páginas del índice secundario antes de DROP INDEX
+    let idx_root = exec
+        .database()
+        .catalog()
+        .get_schema("docs")
+        .unwrap()
+        .find_index_for_column(1)
+        .unwrap()
+        .root_page;
+    let idx_pages = BPlusTree::collect_pages(exec.database_mut().pager_mut(), idx_root).unwrap();
+    let pages_before_drop = exec.database().page_count();
+
+    exec.execute_sql("DROP INDEX idx_age;").unwrap();
+    for &pid in &idx_pages {
+        let data = exec
+            .database_mut()
+            .pager_mut()
+            .read_page(pid)
+            .unwrap()
+            .data();
+        assert_eq!(data[0], 0, "página de índice liberada debe quedar vacía");
+        assert!(
+            data[8..].iter().all(|&b| b == 0),
+            "claves de índice borrado no deben quedar legibles en disco"
+        );
+    }
+
+    // Recrear el índice reutiliza las páginas liberadas sin hacer crecer el archivo
+    exec.execute_sql("CREATE INDEX idx_age2 ON docs (age);")
+        .unwrap();
+    assert_eq!(exec.database().page_count(), pages_before_drop);
+
+    // DROP TABLE libera y borra a ceros páginas de datos e índices, y recrear las reutiliza
+    let data_pages: Vec<_> = exec
+        .database()
+        .catalog()
+        .table_page_ownership()
+        .into_iter()
+        .find(|(s, _)| s.name == "docs")
+        .unwrap()
+        .1
+        .to_vec();
+    exec.execute_sql("DROP TABLE docs;").unwrap();
+    for &pid in &data_pages {
+        let data = exec
+            .database_mut()
+            .pager_mut()
+            .read_page(pid)
+            .unwrap()
+            .data();
+        assert_eq!(data[0], 0);
+        assert!(data[8..].iter().all(|&b| b == 0));
+    }
+
+    exec.execute_sql("CREATE TABLE docs2 (id INT PRIMARY KEY, body TEXT);")
+        .unwrap();
+    exec.execute_sql("BEGIN;").unwrap();
+    for id in 1..=20 {
+        exec.execute_sql(&format!("INSERT INTO docs2 VALUES ({id}, '{big}');"))
+            .unwrap();
+    }
+    exec.execute_sql("COMMIT;").unwrap();
+    assert_eq!(
+        exec.database().page_count(),
+        pages_before_drop,
+        "recrear tabla tras DROP TABLE debe reutilizar la freelist sin crecer"
+    );
+}
